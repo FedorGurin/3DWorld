@@ -295,6 +295,21 @@ QList<int> VisUDP::removeStale(qint64 nowMs, qint64 timeoutMs)
     return removed;
 }
 
+void VisUDP::updateObject(const TSendVehicleVisSimple &object, qint64 nowMs)
+{
+    updateFlightObj(object, nowMs);
+}
+
+void VisUDP::removeObject(int id)
+{
+    const int index = testFlightObjInList(id);
+    if (index < 0 || index >= samples.size())
+        return;
+    samples.remove(index);
+    flightObjects.remove(index);
+    rebuildIndex();
+}
+
 void VisUDP::clearObjects()
 {
     flightObjects.clear();

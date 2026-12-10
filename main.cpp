@@ -1,5 +1,6 @@
 #include <QApplication>
 #include <QNetworkProxyFactory>
+#include <QFileInfo>
 #include "view3DArea.h"
 
 int main(int argc, char *argv[])
@@ -8,8 +9,12 @@ int main(int argc, char *argv[])
     // загрузка рельефа из интернета: учитываем системные настройки прокси
     QNetworkProxyFactory::setUseSystemConfiguration(true);
 
-    view3DArea *area3D = new view3DArea;
-    area3D->show();
+    a.setApplicationDisplayName(QStringLiteral("3DWorld"));
+    view3DArea view;
+    auto *area3D = &view;
+    QString settingsFile;
+    bool offlineTiles = false;
+    bool npu = false;
     // аргументы: [файл с траекторией] [--terrain широта,долгота[,размер_км]]
     //           [--terrain-stream широта,долгота] [--record файл.rec] [--play файл.rec]
     for(int i = 1; i < argc; i++)
@@ -32,9 +37,23 @@ int main(int argc, char *argv[])
             QStringList v = QString::fromLocal8Bit(argv[++i]).split(",");
             if(v.size() >= 2)
                 area3D->startTerrainStreaming(v[0].toDouble(), v[1].toDouble());
+        }else if (arg == QStringLiteral("--npu")) {
+            npu = true;
+        }else if (arg == QStringLiteral("--visualvar-settings")) {
+            if (i + 1 >= argc) {
+                qCritical("--visualvar-settings requires the VisualVar settings file");
+                return 2;
+            }
+            settingsFile = QFileInfo(QString::fromLocal8Bit(argv[++i])).absoluteFilePath();
+        }else if (arg == QStringLiteral("--offline-tiles")) {
+            offlineTiles = true;
         }else
             area3D->loadTXTFile(arg);
     }
 
+    area3D->setLocalTileSettings(settingsFile, offlineTiles);
+    if (npu && !area3D->startNpuTelemetry())
+        return 1;
+    area3D->show();
     return a.exec();
 }

@@ -98,6 +98,8 @@ public:
     void updateDisplay(qint64 nowMs);
     //! удаление объектов без данных дольше timeoutMs; возвращает их id
     QList<int> removeStale(qint64 nowMs, qint64 timeoutMs);
+    void updateObject(const TSendVehicleVisSimple &object, qint64 nowMs);
+    void removeObject(int id);
     //! удаление всех объектов
     void clearObjects();
 

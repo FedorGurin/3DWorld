@@ -4,6 +4,8 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QFutureWatcher>
+#include <QtConcurrentRun>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
@@ -118,7 +120,19 @@ void TerrainStreamer::setImagery(bool value)
     }
 }
 
-void TerrainStreamer::releaseTile(TTile &tile)
+void TerrainStreamer::setLocalTiles(const VisualVarTiles &source, bool offline)
+{
+    visualVarTiles = source;
+    offlineTiles = offline;
+    clear();
+}
+
+QString TerrainStreamer::imagerySource() const
+{
+    return visualVarTiles.isConfigured() ? tr("Локальные тайлы VisualVar / SAS.Planet") : imageryAttribution;
+}
+
+void TerrainStreamer::releaseGeometry(TTile &tile)
 {
     for(GLuint list : tile.listColor)
         if(list != 0) deadLists.append(list);
@@ -126,6 +140,11 @@ void TerrainStreamer::releaseTile(TTile &tile)
         if(list != 0) deadLists.append(list);
     tile.listColor.clear();
     tile.listTex.clear();
+}
+
+void TerrainStreamer::releaseTile(TTile &tile)
+{
+    releaseGeometry(tile);
     if(tile.texture != 0)
         deadTextures.append(tile.texture);
     tile.texture = 0;
@@ -253,11 +272,13 @@ void TerrainStreamer::updateLevel(int levelIndex, double lat, double lon)
             {
                 TTile t;
                 t.level = levelIndex;
+                t.serial = ++nextTileSerial;
                 t.x = tx; t.y = ty;
                 t.state = 0;
                 t.g = 0;
                 t.imagePending = -1;
                 t.imageFailed  = false;
+                t.hasImagePart = false;
                 t.texture = 0;
                 t.water = t.count = 0;
                 it = level.tiles.insert(k, t);
@@ -274,11 +295,11 @@ void TerrainStreamer::updateLevel(int levelIndex, double lat, double lon)
         TTile &t = level.tiles[m.second];
         if(t.state == 0)
             heights.append({levelIndex, m.second, -1});
-        if(imageryEnabled && t.imagePending < 0 && t.texture == 0)
+        if(imageryEnabled && (!offlineTiles || visualVarTiles.isConfigured()) && t.imagePending < 0 && t.texture == 0)
         {
             t.imagePending = 4;
-            t.image = QImage(2 * TILE_PX, 2 * TILE_PX, QImage::Format_RGB32);
-            t.image.fill(Qt::black);
+            t.image = QImage(2 * TILE_PX, 2 * TILE_PX, QImage::Format_ARGB32_Premultiplied);
+            t.image.fill(Qt::transparent);
             for(int p = 0; p < 4; p++)
                 images.append({levelIndex, m.second, p});
         }
@@ -297,17 +318,19 @@ void TerrainStreamer::updateLevel(int levelIndex, double lat, double lon)
 
 void TerrainStreamer::pump()
 {
-    // сначала высоты (без них нечего рисовать), затем снимки
-    while(inFlight < MAX_IN_FLIGHT && (heightQueue.isEmpty() == false || imageQueue.isEmpty() == false))
+    while(inFlight < MAX_IN_FLIGHT && (!heightQueue.isEmpty() || !imageQueue.isEmpty()))
     {
-        TRequest r = heightQueue.isEmpty() == false ? heightQueue.takeFirst() : imageQueue.takeFirst();
+        const bool loadImage = !imageQueue.isEmpty() && (heightQueue.isEmpty() || visualVarTiles.isConfigured());
+        const TRequest r = loadImage ? imageQueue.takeFirst() : heightQueue.takeFirst();
         startRequest(r);
     }
     const int pending = pendingCount();
     if(pending > 0)
         emit status(QString::fromUtf8("Подгрузка рельефа: %1 запросов").arg(pending));
+    else if (offlineTiles)
+        emit status(tr("Высоты из кэша: %1 тайлов. Вне покрытия — плоская карта.").arg(readyCount()));
     else
-        emit status(QString::fromUtf8("Рельеф загружен: %1 тайлов").arg(readyCount()));
+        emit status(tr("Рельеф загружен: %1 тайлов").arg(readyCount()));
 }
 
 void TerrainStreamer::startRequest(const TRequest &r)
@@ -331,6 +354,27 @@ void TerrainStreamer::startRequest(const TRequest &r)
         zoom++;
         x = 2 * x + (r.part & 1);
         y = 2 * y + (r.part >> 1);
+        if (visualVarTiles.isConfigured()) {
+            const auto serial = tile.serial;
+            auto *worker = new QFutureWatcher<QImage>(this);
+            connect(worker, &QFutureWatcher<QImage>::finished, this, [this, worker, r, serial] {
+                const QImage image = worker->result();
+                worker->deleteLater();
+                --inFlight;
+                auto &tiles = levels[r.level].tiles;
+                const auto it = tiles.find(r.key);
+                if (it != tiles.end() && it->serial == serial) {
+                    imagePart(*it, r.part, image);
+                    if (it->imagePending == 0 && it->hasImagePart && it->g == 0 && offlineTiles)
+                        buildTile(*it, {});
+                }
+                pump();
+            });
+            ++inFlight;
+            const auto source = visualVarTiles;
+            worker->setFuture(QtConcurrent::run([source, zoom, x, y] { return source.load(zoom, x, y); }));
+            return;
+        }
         path = imagePath(zoom, x, y);
         url  = makeUrl(imageryUrl, zoom, x, y);
     }
@@ -344,7 +388,16 @@ void TerrainStreamer::startRequest(const TRequest &r)
             imagePart(tile, r.part, cached);
         return;
     }
+    if (offlineTiles) {
+        if (r.part < 0) {
+            if (tile.g == 0)
+                buildTile(tile, {});
+            tile.state = 3;
+        }
+        return;
+    }
     QNetworkRequest request{QUrl(url)};
+    request.setTransferTimeout(5000);
     request.setAttribute(QNetworkRequest::FollowRedirectsAttribute, true);
     request.setRawHeader("User-Agent", "3DWorld terrain streamer");
     QNetworkReply *reply = manager->get(request);
@@ -352,7 +405,7 @@ void TerrainStreamer::startRequest(const TRequest &r)
     reply->setProperty("key", r.key);
     reply->setProperty("part", r.part);
     reply->setProperty("path", path);
-    reply->setProperty("origin", QString("%1,%2").arg(lat0, 0, 'f', 9).arg(lon0, 0, 'f', 9));
+    reply->setProperty("serial", tile.serial);
     if(r.part < 0)
         tile.state = 1;
     inFlight++;
@@ -365,10 +418,9 @@ void TerrainStreamer::replyFinished(QNetworkReply *reply)
     const int levelIndex = reply->property("level").toInt();
     const qint64 k = reply->property("key").toLongLong();
     const int part = reply->property("part").toInt();
-    const QString origin = QString("%1,%2").arg(lat0, 0, 'f', 9).arg(lon0, 0, 'f', 9);
     auto it = levels[levelIndex].tiles.find(k);
     // тайл уже выгружен или сменилось начало координат
-    if(it == levels[levelIndex].tiles.end() || reply->property("origin").toString() != origin)
+    if(it == levels[levelIndex].tiles.end() || reply->property("serial").toULongLong() != it->serial)
     {
         pump();
         return;
@@ -380,7 +432,9 @@ void TerrainStreamer::replyFinished(QNetworkReply *reply)
         data = reply->readAll();
         image.loadFromData(data);
     }
-    if(image.isNull() == false)
+    if (image.size() != QSize(TILE_PX, TILE_PX) && part < 0)
+        image = {};
+    if (!image.isNull())
     {
         const QString path = reply->property("path").toString();
         QDir().mkpath(QFileInfo(path).path());
@@ -392,6 +446,8 @@ void TerrainStreamer::replyFinished(QNetworkReply *reply)
     {
         if(image.isNull())
         {
+            if (it->g == 0 && visualVarTiles.isConfigured())
+                buildTile(*it, {});
             it->state = 3;
             emit status(QString::fromUtf8("Ошибка загрузки тайла высот: %1").arg(reply->errorString()));
         }else
@@ -410,20 +466,26 @@ void TerrainStreamer::imagePart(TTile &tile, int part, const QImage &image)
     if(tile.imagePending <= 0)
         return;
     if(image.isNull())
-        tile.imageFailed = true;
+        tile.imageFailed = !visualVarTiles.isConfigured();
     else
     {
+        tile.hasImagePart = true;
         QPainter painter(&tile.image);
         painter.drawImage(QRect((part & 1) * TILE_PX, (part >> 1) * TILE_PX, TILE_PX, TILE_PX), image);
     }
     tile.imagePending--;
-    if(tile.imagePending == 0 && tile.imageFailed)
+    if(tile.imagePending == 0 && (tile.imageFailed || !tile.hasImagePart))
         tile.image = QImage();
 }
 
 void TerrainStreamer::buildTile(TTile &tile, const QImage &src)
 {
     const TLevel &level = levels[tile.level];
+    if (!src.isNull() && src.size() != QSize(TILE_PX, TILE_PX)) {
+        tile.state = 3;
+        return;
+    }
+    releaseGeometry(tile);
     const QImage image = src.convertToFormat(QImage::Format_RGB32);
     const int cells = TILE_PX / level.step;
     const int g = cells + 1;
@@ -445,7 +507,7 @@ void TerrainStreamer::buildTile(TTile &tile, const QImage &src)
             if(dLon > 180.0)  dLon -= 360.0;
             if(dLon < -180.0) dLon += 360.0;
             const double z = dLon * M_PI / 180.0 * EARTH_R * cosLat0;
-            const QRgb c = image.pixel(px, py);
+            const QRgb c = image.isNull() ? qRgb(128, 0, 0) : image.pixel(px, py);
             // формат Terrarium: высота = R*256 + G + B/256 - 32768
             double h = qRed(c) * 256.0 + qGreen(c) + qBlue(c) / 256.0 - 32768.0;
             if(h < 0.0)
@@ -467,19 +529,22 @@ void TerrainStreamer::buildTile(TTile &tile, const QImage &src)
             if(n.y() < 0.0f)
                 n = -n;
             float c[3];
-            terrainColor(p.y(), n.y(), c);
+            terrainColor(image.isNull() ? 150.0f : p.y(), n.y(), c);
             float *v = &tile.vertices[(i * g + j) * 9];
             v[0] = p.x(); v[1] = p.y(); v[2] = p.z();
             v[3] = n.x(); v[4] = n.y(); v[5] = n.z();
             v[6] = c[0];  v[7] = c[1];  v[8] = c[2];
-            if(p.y() < 3.0f)
-                tile.water++;
-            tile.count++;
+            if (!image.isNull()) {
+                if (p.y() < 3.0f)
+                    tile.water++;
+                tile.count++;
+            }
             if(minH == 0.0f || p.y() < minH)
                 minH = p.y();
         }
     }
-    tile.state = 2;
+    if (!image.isNull())
+        tile.state = 2;
 }
 
 GLuint TerrainStreamer::compileRegion(const TTile &tile, int i0, int i1, int j0, int j1, bool textured)
@@ -545,7 +610,7 @@ void TerrainStreamer::compileTile(TTile &tile, bool textured)
 
 void TerrainStreamer::drawTile(TTile &tile, const QSet<qint64> *covered, int &compileBudget)
 {
-    if(tile.state != 2)
+    if(tile.g == 0)
         return;
     if(tile.listColor.isEmpty())
     {
@@ -570,33 +635,37 @@ void TerrainStreamer::drawTile(TTile &tile, const QSet<qint64> *covered, int &co
                      GL_RGBA, GL_UNSIGNED_BYTE, img.constBits());
         glBindTexture(GL_TEXTURE_2D, 0);
         tile.image = QImage();
-        compileTile(tile, true);
         compileBudget--;
     }
+    if (imageryEnabled && tile.texture != 0 && tile.listTex.isEmpty() && compileBudget > 0) {
+        compileTile(tile, true);
+        --compileBudget;
+    }
     const bool textured = imageryEnabled && tile.texture != 0 && tile.listTex.isEmpty() == false;
-    if(textured)
-    {
+    const auto drawBlocks = [&](const QVector<GLuint> &lists) {
+        const int blocks = levels[tile.level].blocks;
+        for (int i = 0; i < blocks; ++i) {
+            for (int j = 0; j < blocks; ++j) {
+                if (covered && covered->contains(key(tile.x * blocks + j, tile.y * blocks + i)))
+                    continue;
+                glCallList(lists[i * blocks + j]);
+            }
+        }
+    };
+    if (!textured || visualVarTiles.isConfigured())
+        drawBlocks(tile.listColor);
+    if (textured) {
+        glPushAttrib(GL_ENABLE_BIT | GL_COLOR_BUFFER_BIT);
         glEnable(GL_TEXTURE_2D);
         glBindTexture(GL_TEXTURE_2D, tile.texture);
         glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
-    }
-    const QVector<GLuint> &lists = textured ? tile.listTex : tile.listColor;
-    const int blocks = levels[tile.level].blocks;
-    for(int bi = 0; bi < blocks; bi++)
-    {
-        for(int bj = 0; bj < blocks; bj++)
-        {
-            // блок закрыт уже нарисованным тайлом ближнего слоя
-            if(covered != nullptr &&
-               covered->contains(key(tile.x * blocks + bj, tile.y * blocks + bi)))
-                continue;
-            glCallList(lists[bi * blocks + bj]);
+        if (visualVarTiles.isConfigured()) {
+            glEnable(GL_ALPHA_TEST);
+            glAlphaFunc(GL_GREATER, 0.5f);
         }
-    }
-    if(textured)
-    {
+        drawBlocks(tile.listTex);
         glBindTexture(GL_TEXTURE_2D, 0);
-        glDisable(GL_TEXTURE_2D);
+        glPopAttrib();
     }
 }
 
@@ -615,7 +684,7 @@ void TerrainStreamer::draw()
     for(auto it = levels[0].tiles.begin(); it != levels[0].tiles.end(); ++it)
     {
         drawTile(*it, nullptr, budget);
-        if(it->state == 2 && it->listColor.isEmpty() == false)
+        if(it->g != 0 && !it->listColor.isEmpty())
             drawnNear.insert(it.key());
     }
     // дальний слой - только там, где нет ближних тайлов

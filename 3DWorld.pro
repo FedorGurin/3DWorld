@@ -7,9 +7,9 @@
 
 TARGET = 3DWorld
 TEMPLATE = app
-CONFIG += qt opengl thread rtti console
+CONFIG += qt opengl thread rtti console c++17
 #CONFIG +=build_all
-QT += xml opengl widgets gui network
+QT += xml opengl widgets gui network concurrent
 
 
 # Каталог с библиотеками для Windows (QGLViewer2.lib/QGLViewerd2.lib)
@@ -67,6 +67,8 @@ SOURCES += main.cpp\
     view3DHud.cpp \
     terrainDownloader.cpp \
     terrainStreamer.cpp \
+    visualvartiles.cpp \
+    nputelemetry.cpp \
     visudp.cpp \
     formsettings.cpp \
     TemplateNASP.cpp \
@@ -81,6 +83,8 @@ OBJ_Loader.h \
     view3DHud.h \
     terrainDownloader.h \
     terrainStreamer.h \
+    visualvartiles.h \
+    nputelemetry.h \
     terrainColor.h \
     visudp.h \
     dataPath.h \

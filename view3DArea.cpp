@@ -167,6 +167,41 @@ view3DArea::view3DArea():QGLViewer()
     connect(setting,SIGNAL(rotateMap(double)),  this,SLOT(setRotateMap(double)));
     connect(&net,SIGNAL(resetTrajectory()),this,SLOT(slotReset()));
 }
+bool view3DArea::startNpuTelemetry()
+{
+    if (!npuTelemetry.start()) {
+        qWarning("3DWorld: %s", qPrintable(npuTelemetry.errorString()));
+        setting->setNetStatus(tr("Не удалось открыть приём НПУ на UDP 7031"));
+        return false;
+    }
+    vecCameraInTargetSystem = glm::vec3(-120.0f, 45.0f, 0.0f);
+    return true;
+}
+
+void view3DArea::setLocalTileSettings(const QString &settingsFile, bool offline)
+{
+    streamer->setLocalTiles(VisualVarTiles(settingsFile), offline);
+}
+
+void view3DArea::receiveNpuPosition(qint64 nowMs)
+{
+    if (!npuTelemetry.active() || net.isPlaying() || dataFromTXTFile)
+        return;
+    const bool firstPosition = !npuTelemetry.hasPosition();
+    TSendVehicleVisSimple aircraft{};
+    if (npuTelemetry.read(nowMs, aircraft)) {
+        net.updateObject(aircraft, nowMs);
+        globalTime = aircraft.time;
+        if (firstPosition) {
+            startTerrainStreaming(radianToGrad(aircraft.fi0_geo), radianToGrad(aircraft.lam0_geo));
+            cameraObjId = aircraft.id;
+        }
+    } else if (npuTelemetry.hasPosition() && !npuTelemetry.isCurrent(nowMs)) {
+        net.removeObject(NpuTelemetry::aircraftId);
+        trs.remove(NpuTelemetry::aircraftId);
+    }
+}
+
 void view3DArea::slotReset()
 {
     for(auto it = trs.begin(); it != trs.end(); ++it)
@@ -512,6 +547,7 @@ void view3DArea::draw()
         nowMs = sceneClock.elapsed();
         if(net.checkDatagrams(nowMs)==true && dataFromTXTFile == false)
             globalTime = net.synch_time;
+        receiveNpuPosition(nowMs);
     }
     if(dataFromTXTFile == false)
     {
@@ -526,7 +562,7 @@ void view3DArea::draw()
     refreshCameraObject();
     // если модель передает географическую точку начала координат (рад),
     // подгружаемый рельеф привязывается к ней
-    if(terrainStreaming == true && net.getVehicleObj()->isEmpty() == false)
+    if(terrainStreaming && !npuTelemetry.active() && !net.getVehicleObj()->isEmpty())
     {
         const TSendVehicleVisSimple &first = net.getVehicleObj()->first();
         if(first.fi0_geo != 0.0 || first.lam0_geo != 0.0)
@@ -536,7 +572,8 @@ void view3DArea::draw()
 
     if(cameraToThisObj != nullptr)
     {
-        d = 6371000.0*atan(sqrt(cameraToThisObj->cg_y*(2*6371000.0+cameraToThisObj->cg_y))/6371000.0);
+        const double altitude = qMax(0.0, cameraToThisObj->cg_y);
+        d = qMax(1000.0, 6371000.0 * atan(sqrt(altitude * (2 * 6371000.0 + altitude)) / 6371000.0));
         setSceneRadius(d);
     }else
     {
@@ -927,7 +964,7 @@ void view3DArea::animate()
     // отправка органов управления
     if(horFilter->delta()>10e-3 || verFilter->delta()>10e-3)
     {
-        if(cameraToThisObj != nullptr)
+        if (cameraToThisObj != nullptr && cameraToThisObj->id != NpuTelemetry::aircraftId)
         {
             float x = horFilter->curValue();
             float y = verFilter->curValue();
@@ -1249,7 +1286,7 @@ void view3DArea::drawObject(T3DObject *obj,
 void view3DArea::drawILS()
 {
     // HUD имеет смысл только для камеры, привязанной к объекту
-    if(cameraToThisObj == nullptr || cameraUp == true)
+    if(cameraToThisObj == nullptr || cameraUp || cameraToThisObj->id == NpuTelemetry::aircraftId)
         return;
 
     THudData data;
@@ -1307,13 +1344,18 @@ void view3DArea::drawStateLine()
     drawText((width()/2)-20,height()-20,"Current Object="+prefix);
 
     drawText((width()/2)-20,height()-40,"Time="+QString::number(globalTime));
+    if (npuTelemetry.active() && !net.isPlaying() && !dataFromTXTFile) {
+        const auto status = npuTelemetry.isCurrent(sceneClock.elapsed()) ? tr("ВПНП · данные актуальны") :
+                            npuTelemetry.hasPosition() ? tr("ВПНП · данные потеряны") : tr("ВПНП · ожидание координат от НПУ");
+        drawText(12, 24, status);
+    }
     // подпись источника спутниковых снимков (условие лицензии)
     if(terra == true && ((terrainStreaming && streamer->hasImagery()) ||
                          (terrainStreaming == false && terrainTexture != 0 && terrainImagery)))
     {
         QFont small;
         small.setPointSize(7);
-        drawText(4, height() - 4, streamer->imageryAttribution, small);
+        drawText(4, height() - 4, terrainStreaming ? streamer->imagerySource() : streamer->imageryAttribution, small);
     }
     drawText((width()/2)-20,height()-10,"Time="+QString::number(globalTimeDebug));
 }
@@ -1392,7 +1434,8 @@ void view3DArea::drawTerra()
         // земля за подгруженной областью
         const bool isWater = streamer->waterFraction() > 0.5f;
         terrainColor(isWater ? 0.0f : 150.0f, 1.0f, outerGroundColor);
-        outerGroundHeight = isWater ? 0.0f : streamer->minHeight() - 50.0f;
+        // Keep the background plane below the rendered tiles, including sea level.
+        outerGroundHeight = streamer->minHeight() - 50.0f;
     }else
     {
         // рельеф не меняется между кадрами - формируем список отображения
@@ -1893,7 +1936,6 @@ void view3DArea::cameraToObject()
     camera()->setPosition(Vec(vecCameraInGeoSys.x,
                               vecCameraInGeoSys.y,
                               vecCameraInGeoSys.z));
-
     setSceneCenter(Vec(vecCameraInGeoSys.x,
                        0.0,
                        vecCameraInGeoSys.z));
@@ -1928,6 +1970,12 @@ void view3DArea::cameraToObject()
 
     curFi= radianToGrad(cameraToThisObj->fi);
     curUnt= radianToGrad(cameraToThisObj->unt);
+
+    if (cameraToThisObj->id == NpuTelemetry::aircraftId && !cameraUp && !cameraToBack) {
+        camera()->setUpVector(Vec(0.0, 1.0, 0.0));
+        camera()->lookAt(Vec(vec1.x, vec1.y, vec1.z));
+        return;
+    }
 
     // углы повортов камеры в радианах
     double tan_tar_radian=  cameraToThisObj->tan;

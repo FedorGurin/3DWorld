@@ -10,6 +10,8 @@
 #include <QVector>
 #include <QtGui/qopengl.h>
 
+#include "visualvartiles.h"
+
 class QNetworkAccessManager;
 class QNetworkReply;
 
@@ -37,6 +39,8 @@ public:
     //! наложение спутниковых снимков
     void setImagery(bool value);
     bool imagery() const {return imageryEnabled;}
+    void setLocalTiles(const VisualVarTiles &source, bool offline);
+    QString imagerySource() const;
 
     //! адрес тайлов высот и снимков: {z}, {x}, {y} заменяются номерами тайла
     QString urlTemplate;
@@ -64,6 +68,7 @@ private:
     struct TTile
     {
         int level, x, y;
+        quint64 serial;
         //! высоты: 0 - в очереди, 1 - загружается, 2 - готов, 3 - ошибка
         int state;
         //! вершины: позиция, нормаль, цвет (9 float на вершину), сетка g x g
@@ -76,6 +81,7 @@ private:
         //! снимок: осталось загрузить частей (-1 - не запрашивался), изображение, текстура
         int imagePending;
         bool imageFailed;
+        bool hasImagePart;
         QImage image;
         GLuint texture;
         int water, count;
@@ -115,6 +121,7 @@ private:
     void compileTile(TTile &tile, bool textured);
     //! освобождение ресурсов OpenGL (откладывается до отрисовки)
     void releaseTile(TTile &tile);
+    void releaseGeometry(TTile &tile);
     //! отрисовка тайла (блоки, закрытые тайлами ближнего уровня, пропускаются)
     void drawTile(TTile &tile, const QSet<qint64> *covered, int &compileBudget);
 
@@ -128,6 +135,9 @@ private:
     double lat0, lon0;
     float minH;
     bool imageryEnabled;
+    bool offlineTiles = false;
+    VisualVarTiles visualVarTiles;
+    quint64 nextTileSerial = 0;
 };
 
 #endif // TERRAINSTREAMER_H

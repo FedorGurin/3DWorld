@@ -21,6 +21,7 @@
 #include "OBJ_Loader.h"
 #include "math_func.h"
 #include "visudp.h"
+#include "nputelemetry.h"
 //#include "viewILS.h"
 #include "formsettings.h"
 #include "TemplateNASP.hpp"
@@ -154,6 +155,8 @@ public:
         setting->setTerrainStreamingChecked(true, lat, lon);
         setTerrainStreaming(true, lat, lon);
     }
+    bool startNpuTelemetry();
+    void setLocalTileSettings(const QString &settingsFile, bool offline);
     //! статус загрузки модели из файла
     void statusLoad(bool);
     //! поиск времени на интервале
@@ -326,6 +329,8 @@ private:
     //char* camera_name;
     //! сетевое взаимодействие
     VisUDP net;
+    NpuTelemetry npuTelemetry;
+    void receiveNpuPosition(qint64 nowMs);
     //! положение ручек
     float horStick;
     float verStick;
