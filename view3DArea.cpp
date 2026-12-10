@@ -174,7 +174,7 @@ bool view3DArea::startNpuTelemetry()
         setting->setNetStatus(tr("Не удалось открыть приём НПУ на UDP 7031"));
         return false;
     }
-    vecCameraInTargetSystem = glm::vec3(-120.0f, 45.0f, 0.0f);
+    vecCameraInTargetSystem = glm::vec3(-49.0f, 23.0f, 26.0f);
     return true;
 }
 
@@ -446,6 +446,7 @@ void view3DArea::readAllModels()
         float length;
     };
     const TModelInfo models[] = {
+        {NpuTelemetry::aircraftModelCode, "libs/npu_aircraft.obj", 0.0f},
         {105, "libs/cone.obj",  0.0f},  // конус
         {101, "libs/f15.obj",  19.4f},  // F-15
         {102, "libs/f15.obj",  19.4f},  // цель (F-15)

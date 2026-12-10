@@ -42,7 +42,7 @@ bool NpuTelemetry::read(qint64 nowMs, TSendVehicleVisSimple &aircraft)
         const double lonRad = qDegreesToRadians(longitude);
         if (!hasPosition()) {
             last_.id = aircraftId;
-            last_.code = 101;
+            last_.code = aircraftModelCode;
             last_.fi0_geo = qDegreesToRadians(qBound(-84.0, latitude, 84.0));
             last_.lam0_geo = lonRad;
         }

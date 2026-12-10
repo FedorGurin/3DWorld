@@ -8,6 +8,7 @@ class NpuTelemetry
 {
 public:
     static constexpr int aircraftId = 0x22000001;
+    static constexpr int aircraftModelCode = 0x22000002;
     static constexpr qint64 timeoutMs = 3000;
 
     bool start();
