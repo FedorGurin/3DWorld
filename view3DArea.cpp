@@ -1244,8 +1244,8 @@ void view3DArea::animate()
     const double frameSec = qBound(0.0, elapsedSec, 0.25);
     const AircraftControls &target = manualAircraft ? previewControls : npuTelemetry.controls();
     const qint64 now = sceneClock.elapsed();
-    const bool liveRpm = !net.isPlaying() && !dataFromTXTFile && npuTelemetry.isCurrent(now) && npuTelemetry.hasPropellerRpm(now);
-    aircraftControls.rpm = manualAircraft || liveRpm ? target.rpm : 0.0f;
+    const bool live = !net.isPlaying() && !dataFromTXTFile && npuTelemetry.isCurrent(now);
+    aircraftControls.rpm = manualAircraft ? previewControls.rpm : live ? npuTelemetry.propellerRpm(now) : 0.0f;
     const double propellerTravel = 6.0 * aircraftControls.rpm * elapsedSec;
     propellerPhase = std::fmod(propellerPhase + propellerTravel, 360.0);
     // При большом угловом шаге три лопасти дают стробоскопический эффект.
@@ -2142,6 +2142,11 @@ void view3DArea::drawStateLine(double sceneRange)
                 << triple(tr("Координаты X/Y/Z"), curX, curY, curZ)
                 << triple(tr("Скорость X/Y/Z"), curVx_g, curVy_g, curVz_g)
                 << triple(tr("Скорость в осях борта"), curVx_c, curVy_c, curVz_c)
+        if (cameraToThisObj->id == NpuTelemetry::aircraftId) {
+            const double rpm = npuTelemetry.hasEngineRpm(sceneClock.elapsed())
+                ? npuTelemetry.engineRpm() : std::numeric_limits<double>::quiet_NaN();
+            details << tr("Двигатель  %1").arg(measure(rpm, 0, tr(" об/мин")));
+        }
                 << triple(tr("Угловая скорость"), curWx, curWy, curWz)
                 << triple(tr("Перегрузка X/Y/Z"), curNxa, curNya, curNza)
                 << tr("Атака %1° · скольжение %2°").arg(curAlfa, 0, 'f', 1).arg(curBeta, 0, 'f', 1);

@@ -37,14 +37,17 @@ public:
     bool hasGroundSpeed(qint64 nowMs) const {return groundSpeedMs_ >= 0 && nowMs - groundSpeedMs_ < timeoutMs;}
     bool hasLoadFactor(qint64 nowMs) const {return loadFactorMs_ >= 0 && nowMs - loadFactorMs_ < timeoutMs;}
     double groundSpeed() const {return groundSpeed_;}
-    bool hasPropellerRpm(qint64 nowMs) const {return rpmMs_ >= 0 && nowMs - rpmMs_ < timeoutMs;}
+    bool hasEngineRpm(qint64 nowMs) const {return engineRpmMs_ >= 0 && nowMs - engineRpmMs_ < timeoutMs;}
+    double engineRpm() const {return engineRpm_;}
+    float propellerRpm(qint64 nowMs) const;
 
 private:
     QUdpSocket socket_;
     qint64 lastPositionMs_ = -1;
     qint64 headingMs_ = -1, pitchMs_ = -1, rollMs_ = -1, speedMs_ = -1, rpmMs_ = -1;
     qint64 groundSpeedMs_ = -1, loadFactorMs_ = -1;
-    double groundSpeed_ = 0.0;
+    qint64 engineRpmMs_ = -1;
+    double groundSpeed_ = 0.0, engineRpm_ = 0.0, propellerRpm_ = 0.0;
     TSendVehicleVisSimple last_{};
     AircraftControls controls_;
 };

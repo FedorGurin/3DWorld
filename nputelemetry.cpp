@@ -12,6 +12,8 @@ constexpr quint16 localPort = 7031;
 constexpr int maxPacketBytes = 512;
 constexpr double earthRadius = 6371000.0; // Same tangent plane as TerrainStreamer.
 constexpr double unavailable = std::numeric_limits<double>::quiet_NaN();
+// Used only to animate the 3D propeller when no gearbox ratio is configured.
+constexpr double previewGearRatio = 2.0;
 
 bool inRange(double value, double minimum, double maximum)
 {
@@ -31,6 +33,13 @@ bool NpuTelemetry::start()
     return socket_.bind(QHostAddress::LocalHost, localPort, QUdpSocket::DontShareAddress);
 }
 
+float NpuTelemetry::propellerRpm(qint64 nowMs) const
+{
+    if (rpmMs_ >= 0 && nowMs - rpmMs_ < timeoutMs)
+        return float(qMin(propellerRpm_, double(AircraftControls::maxPropellerRpm)));
+    return hasEngineRpm(nowMs) ? float(qMin(engineRpm_ / previewGearRatio, double(AircraftControls::maxPropellerRpm))) : 0.0f;
+}
+
 bool NpuTelemetry::read(qint64 nowMs, TSendVehicleVisSimple &aircraft)
 {
     bool updated = false;
@@ -48,7 +57,7 @@ bool NpuTelemetry::read(qint64 nowMs, TSendVehicleVisSimple &aircraft)
         const double latRad = qDegreesToRadians(latitude);
         const double lonRad = qDegreesToRadians(longitude);
         if (!isCurrent(nowMs))
-            controls_.rpm = 0.0f;
+            rpmMs_ = engineRpmMs_ = -1;
         if (!hasPosition()) {
             last_.id = aircraftId;
             last_.code = aircraftModelCode;
@@ -101,11 +110,8 @@ bool NpuTelemetry::read(qint64 nowMs, TSendVehicleVisSimple &aircraft)
         readControl(position, QStringLiteral("aileron"), controls_.aileron, -25.0f, 25.0f);
         readControl(position, QStringLiteral("elevator"), controls_.elevator, -25.0f, 25.0f);
         readControl(position, QStringLiteral("rudder"), controls_.rudder, -30.0f, 30.0f);
-        const double rpm = position.value(QStringLiteral("rpm")).toDouble(unavailable);
-        if (std::isfinite(rpm)) {
-            controls_.rpm = float(qBound(0.0, rpm, double(AircraftControls::maxPropellerRpm)));
-            rpmMs_ = nowMs;
-        }
+        readMeasurement(QStringLiteral("engineRpm"), engineRpm_, engineRpmMs_, true);
+        readMeasurement(QStringLiteral("rpm"), propellerRpm_, rpmMs_, true);
         updated = true;
     }
     if (updated)
