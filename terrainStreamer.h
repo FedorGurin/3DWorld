@@ -84,6 +84,7 @@ private:
     {
         int level, x, y;
         quint64 serial;
+        quint64 geometryVersion = 0;
         //! высоты: 0 - в очереди, 1 - загружается, 2 - готов, 3 - ошибка
         int state;
         //! вершины: позиция, нормаль, цвет (9 float на вершину), сетка g x g
@@ -122,6 +123,15 @@ private:
     struct ProjectedVertex {
         QVector3D point, normal, skirt;
     };
+    struct SasDetail {
+        int x, y;
+        quint64 serial;
+        quint64 geometryVersion = 0;
+        bool requested = false;
+        QImage image;
+        GLuint texture = 0;
+        GLuint geometry = 0;
+    };
     static qint64 key(int x, int y) {return (qint64(x) << 32) | qint64(quint32(y));}
     QString tilePath(int zoom, int x, int y) const;
     QString imagePath(int zoom, int x, int y) const;
@@ -140,9 +150,14 @@ private:
     void buildTile(TTile &tile, const QImage &image, int sourceZoom = -1);
     //! часть снимка готова
     void imagePart(TTile &tile, int part, const QImage &image);
+    void updateSasDetail(double latitude, double longitude);
+    void pumpSasDetail();
+    void drawSasDetail(int &compileBudget);
+    void releaseSasDetail(const SasDetail &tile);
+    ProjectedVertex projectVertex(const float *p, double cs, double sn) const;
     //! компиляция блока сетки [i0;i1] x [j0;j1]
     GLuint compileRegion(const TTile &tile, const QVector<ProjectedVertex> &projected,
-                         int i0, int i1, int j0, int j1, bool textured);
+                         int i0, int i1, int j0, int j1, bool textured, bool detail = false);
     void compileTile(TTile &tile, bool textured);
     //! освобождение ресурсов OpenGL (откладывается до отрисовки)
     void releaseTile(TTile &tile);
@@ -154,6 +169,9 @@ private:
     QVector<TLevel> levels;
     QList<TRequest> heightQueue;
     QList<TRequest> imageQueue;
+    QHash<qint64, SasDetail> sasDetails;
+    QList<qint64> sasDetailQueue;
+    int sasDetailX = -1, sasDetailY = -1, sasDetailInFlight = 0;
     QVector<GLuint> deadLists;
     QVector<GLuint> deadTextures;
     int inFlight;

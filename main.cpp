@@ -15,6 +15,7 @@ int main(int argc, char *argv[])
     auto *area3D = &view;
     QString settingsFile;
     QString elevationDirectory;
+    QString sasCacheDirectory;
     bool offlineTiles = false;
     bool npu = false;
     QHostAddress terrainQueryAddress(QHostAddress::LocalHost);
@@ -84,6 +85,12 @@ int main(int argc, char *argv[])
                 qCritical("--terrain-query-port requires a UDP port from 0 to 65535");
                 return 2;
             }
+        }else if (arg == QStringLiteral("--sas-cache")) {
+            if (i + 1 >= argc) {
+                qCritical("--sas-cache requires the SAS.Planet cache directory");
+                return 2;
+            }
+            sasCacheDirectory = QString::fromLocal8Bit(argv[++i]);
         }else if (arg == QStringLiteral("--terrain-cache")) {
             if (i + 1 >= argc) {
                 qCritical("--terrain-cache requires the Terrarium tiles directory");
@@ -100,6 +107,10 @@ int main(int argc, char *argv[])
     }
 
     area3D->setLocalTileSettings(settingsFile, offlineTiles, elevationDirectory);
+    if (!sasCacheDirectory.isEmpty() && !area3D->setSasCacheDirectory(sasCacheDirectory)) {
+        qCritical("No supported SAS.Planet file layers in %s", qPrintable(sasCacheDirectory));
+        return 2;
+    }
     area3D->startTerrainQueries(terrainQueryAddress, terrainQueryPort);
     if (npu && !area3D->startNpuTelemetry())
         return 1;

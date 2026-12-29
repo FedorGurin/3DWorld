@@ -2,6 +2,7 @@
 #define FORMSETTINGS_H
 
 #include <QDateTime>
+#include <QStringList>
 #include <QWidget>
 
 #include "nputelemetry.h"
@@ -17,6 +18,7 @@ public:
     explicit FormSettings(QWidget *parent = 0);
     ~FormSettings();
     void setTerrainSource(bool offline, const QString &settingsFile, const QString &elevationDirectory);
+    void setSasCache(const QString &directory, const QStringList &layers, const QString &active);
     void showAstronomicalTime(const QDateTime &time);
 signals:
     void fog(bool);
@@ -51,6 +53,8 @@ signals:
     void terrainStreaming(bool enabled, double lat, double lon);
     void terrainSourceChanged(bool offline, double lat, double lon);
     void visualVarSettingsChanged(const QString &path);
+    void sasDirectoryChanged(const QString &path);
+    void sasLayerChanged(const QString &layer);
     void elevationDirectoryChanged(const QString &path);
     //! сеть: сглаживание движения, удаление молчащих объектов, запись, воспроизведение
     void smoothing(bool);
@@ -72,6 +76,7 @@ private:
     Ui::FormSettings *ui;
     QString visualVarSettings;
     QString elevationDirectory;
+    QString sasDirectory;
 };
 
 #endif // FORMSETTINGS_H

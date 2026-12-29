@@ -162,6 +162,7 @@ public:
     void startTerrainQueries(const QHostAddress &address, quint16 port);
     bool loadBuildings(const QString &path);
     void showAstronomicalTime(const QDateTime &time) {setting->showAstronomicalTime(time);}
+    bool setSasCacheDirectory(const QString &directory, bool remember = false);
     void setLocalTileSettings(const QString &settingsFile, bool offline, const QString &elevationDirectory);
     //! статус загрузки модели из файла
     //! поиск времени на интервале
@@ -360,6 +361,9 @@ private:
     bool offlineTerrain = false;
     bool localTerrainMapSelected = false;
     QString visualVarSettingsFile;
+    QString sasCacheDirectory;
+    QString sasCacheLayer;
+    void storeSasCacheSettings() const;
     QString elevationDirectory;
     //! наложение спутниковых снимков на рельеф
     bool terrainImagery;

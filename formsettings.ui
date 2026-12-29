@@ -504,28 +504,45 @@
           <property name="toolTip"><string>Каталог PNG-тайлов Terrarium в формате z/x/y.png</string></property>
          </widget>
         </item>
-        <item row="6" column="0" colspan="4">
-         <widget class="QLabel" name="labelTerrainStatus"><property name="wordWrap"><bool>true</bool></property></widget>
+        <item row="6" column="0" colspan="3">
+         <widget class="QPushButton" name="pushButtonSasCache">
+          <property name="text"><string>Кэш SAS.Planet…</string></property>
+          <property name="toolTip"><string>Папка cache или папка растрового слоя SAS.Planet</string></property>
+         </widget>
+        </item>
+        <item row="6" column="3">
+         <widget class="QPushButton" name="pushButtonClearSasCache">
+          <property name="text"><string>Сбросить</string></property>
+         </widget>
         </item>
         <item row="7" column="0" colspan="4">
+         <widget class="QComboBox" name="comboSasLayer">
+          <property name="toolTip"><string>Растровый слой из выбранного кэша SAS.Planet</string></property>
+          <property name="accessibleName"><string>Слой SAS.Planet</string></property>
+         </widget>
+        </item>
+        <item row="8" column="0" colspan="4">
+         <widget class="QLabel" name="labelTerrainStatus"><property name="wordWrap"><bool>true</bool></property></widget>
+        </item>
+        <item row="9" column="0" colspan="4">
          <widget class="QCheckBox" name="checkBoxVectorMap">
           <property name="text"><string>Загружать векторную карту</string></property>
           <property name="toolTip"><string>При отключении новые файлы GeoJSON не читаются. Уже загруженные данные остаются в памяти.</string></property>
           <property name="checked"><bool>true</bool></property>
          </widget>
         </item>
-        <item row="8" column="0" colspan="2">
+        <item row="10" column="0" colspan="2">
          <widget class="QCheckBox" name="checkBoxBuildings">
           <property name="text"><string>Показывать дома</string></property>
           <property name="checked"><bool>true</bool></property>
          </widget>
         </item>
-        <item row="8" column="2" colspan="2">
+        <item row="10" column="2" colspan="2">
          <widget class="QPushButton" name="pushButtonBuildings">
           <property name="text"><string>Выбрать GeoJSON…</string></property>
          </widget>
         </item>
-        <item row="9" column="0" colspan="4">
+        <item row="11" column="0" colspan="4">
          <widget class="QLabel" name="labelBuildingStatus"><property name="wordWrap"><bool>true</bool></property></widget>
         </item>
        </layout>

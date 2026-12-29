@@ -1,5 +1,6 @@
 #include "formsettings.h"
 #include "ui_formsettings.h"
+#include "visualvartiles.h"
 #include <QFileDialog>
 #include <QScrollArea>
 #include <QSignalBlocker>
@@ -84,6 +85,16 @@ FormSettings::FormSettings(QWidget *parent) :
         if (!path.isEmpty())
             emit elevationDirectoryChanged(path);
     });
+    connect(ui->pushButtonSasCache, &QPushButton::clicked, this, [this] {
+        const QString path = QFileDialog::getExistingDirectory(this, tr("Кэш SAS.Planet"), sasDirectory);
+        if (!path.isEmpty())
+            emit sasDirectoryChanged(path);
+    });
+    connect(ui->pushButtonClearSasCache, &QPushButton::clicked, this, [this] { emit sasDirectoryChanged({}); });
+    connect(ui->comboSasLayer, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int index) {
+        if (index >= 0)
+            emit sasLayerChanged(ui->comboSasLayer->itemData(index).toString());
+    });
     updateTerrainControls();
 
     ui->dateTimeSky->setTimeSpec(Qt::UTC);
@@ -159,6 +170,19 @@ void FormSettings::setTerrainSource(bool offline, const QString &settingsFile, c
     if (!directory.isEmpty())
         ui->pushButtonElevation->setToolTip(directory);
     updateTerrainControls();
+}
+
+void FormSettings::setSasCache(const QString &directory, const QStringList &layers, const QString &active)
+{
+    sasDirectory = directory;
+    const QSignalBlocker blocker(ui->comboSasLayer);
+    ui->comboSasLayer->clear();
+    for (const auto &layer : layers)
+        ui->comboSasLayer->addItem(VisualVarTiles::layerName(layer), layer);
+    ui->comboSasLayer->setCurrentIndex(ui->comboSasLayer->findData(active));
+    ui->comboSasLayer->setVisible(!layers.isEmpty());
+    ui->pushButtonClearSasCache->setEnabled(!directory.isEmpty());
+    ui->pushButtonSasCache->setToolTip(directory.isEmpty() ? tr("Папка cache или папка растрового слоя SAS.Planet") : directory);
 }
 
 void FormSettings::updateTerrainControls()

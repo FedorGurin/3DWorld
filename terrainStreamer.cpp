@@ -15,6 +15,7 @@
 #include <math.h>
 #include <algorithm>
 #include <cmath>
+#include <utility>
 
 #ifndef GL_GENERATE_MIPMAP
 #define GL_GENERATE_MIPMAP 0x8191
@@ -36,6 +37,9 @@ static const float SKIRT_DEPTH = 300.0f;
 //! разница уровней детализации ближнего и дальнего слоев (4x4 тайла в одном)
 static const int LEVEL_ZOOM_STEP = 2;
 static const int MAX_PARENT_LEVELS = 4;
+// Keep native XYZ z18 pixels in a bounded 3×3 patch near the flight.
+static constexpr int SAS_DETAIL_ZOOM = 16;
+static constexpr int SAS_DETAIL_WORKERS = 2;
 
 static double tileToLon(double tx, int z)
 {
@@ -141,6 +145,7 @@ void TerrainStreamer::setImagery(bool value)
     {
         for(int l = 0; l < levels.size(); l++)
             levels[l].centerX = levels[l].centerY = -1;
+        pumpSasDetail();
     }
 }
 
@@ -156,7 +161,9 @@ QString TerrainStreamer::imagerySource() const
 {
     if (!visualVarTiles.isConfigured())
         return imageryAttribution;
-    const QString local = tr("Локальные тайлы VisualVar / SAS.Planet");
+    const QString local = visualVarTiles.usesSasCache()
+        ? tr("SAS.Planet · %1").arg(VisualVarTiles::layerName(visualVarTiles.layer()))
+        : tr("Локальные тайлы VisualVar / SAS.Planet");
     return offlineTiles || imageryAttribution.isEmpty() ? local : local + " · " + imageryAttribution;
 }
 
@@ -188,6 +195,7 @@ TerrainStreamer::OverviewTile TerrainStreamer::overviewTile(int zoom, int x, int
 
 void TerrainStreamer::releaseGeometry(TTile &tile)
 {
+    tile.geometryVersion = ++nextTileSerial;
     for(GLuint list : tile.listColor)
         if(list != 0) deadLists.append(list);
     for(GLuint list : tile.listTex)
@@ -215,6 +223,11 @@ void TerrainStreamer::clear()
     }
     heightQueue.clear();
     imageQueue.clear();
+    for (const auto &detail : std::as_const(sasDetails))
+        releaseSasDetail(detail);
+    sasDetails.clear();
+    sasDetailQueue.clear();
+    sasDetailX = sasDetailY = -1;
     lastStatus.clear();
     heightError.clear();
     for (QNetworkReply *reply : manager->findChildren<QNetworkReply *>()) {
@@ -315,6 +328,9 @@ bool TerrainStreamer::hasImagery() const
 {
     if(imageryEnabled == false)
         return false;
+    for (const auto &detail : sasDetails)
+        if (detail.geometry != 0)
+            return true;
     for(const TLevel &level : levels)
         for(const TTile &t : level.tiles)
             if(t.texture != 0)
@@ -360,7 +376,89 @@ void TerrainStreamer::update(double focusX, double focusZ)
     const auto [lat, lon] = projection.geographic(focusX, focusZ);
     for(int l = 0; l < levels.size(); l++)
         updateLevel(l, qBound(-84.0, lat, 84.0), lon);
+    if (imageryEnabled && visualVarTiles.usesSasCache())
+        updateSasDetail(qBound(-84.0, lat, 84.0), lon);
     pump();
+}
+
+void TerrainStreamer::updateSasDetail(double latitude, double longitude)
+{
+    const auto center = elevationTilePosition(latitude, longitude, SAS_DETAIL_ZOOM);
+    const int cx = int(center.x()), cy = int(center.y());
+    if (cx == sasDetailX && cy == sasDetailY)
+        return;
+    sasDetailX = cx;
+    sasDetailY = cy;
+    const int count = 1 << SAS_DETAIL_ZOOM;
+    sasDetailQueue.clear();
+    for (auto it = sasDetails.begin(); it != sasDetails.end();) {
+        const int dx = std::abs(it->x - cx);
+        if (qMin(dx, count - dx) > 1 || std::abs(it->y - cy) > 1) {
+            releaseSasDetail(*it);
+            it = sasDetails.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    const QPoint offsets[] = {{0, 0}, {-1, 0}, {1, 0}, {0, -1}, {0, 1}, {-1, -1}, {1, 1}, {-1, 1}, {1, -1}};
+    for (const auto &offset : offsets) {
+        const int x = (cx + offset.x() + count) % count;
+        const int y = cy + offset.y();
+        if (y < 0 || y >= count)
+            continue;
+        const auto k = key(x, y);
+        auto it = sasDetails.find(k);
+        if (it == sasDetails.end()) {
+            SasDetail detail{};
+            detail.x = x;
+            detail.y = y;
+            detail.serial = ++nextTileSerial;
+            it = sasDetails.insert(k, detail);
+        }
+        if (!it->requested)
+            sasDetailQueue.append(k);
+    }
+    pumpSasDetail();
+}
+
+void TerrainStreamer::pumpSasDetail()
+{
+    while (imageryEnabled && sasDetailInFlight < SAS_DETAIL_WORKERS && !sasDetailQueue.isEmpty()) {
+        const auto k = sasDetailQueue.takeFirst();
+        auto it = sasDetails.find(k);
+        if (it == sasDetails.end())
+            continue;
+        it->requested = true;
+        ++sasDetailInFlight;
+        auto *worker = new QFutureWatcher<QImage>(this);
+        connect(worker, &QFutureWatcher<QImage>::finished, this, [this, worker, k, serial = it->serial] {
+            auto it = sasDetails.find(k);
+            if (it != sasDetails.end() && it->serial == serial) {
+                it->image = worker->result();
+                if (!it->image.isNull()) {
+                    auto &near = levels[0];
+                    const int shift = SAS_DETAIL_ZOOM - near.zoom;
+                    const auto parent = near.tiles.find(key(it->x >> shift, it->y >> shift));
+                    if (parent != near.tiles.end() && parent->g == 0)
+                        buildTile(*parent, {});
+                }
+            }
+            worker->deleteLater();
+            --sasDetailInFlight;
+            pumpSasDetail();
+        });
+        worker->setFuture(QtConcurrent::run([source = visualVarTiles, x = it->x, y = it->y] {
+            return source.loadDetail(SAS_DETAIL_ZOOM, x, y);
+        }));
+    }
+}
+
+void TerrainStreamer::releaseSasDetail(const SasDetail &tile)
+{
+    if (tile.geometry)
+        deadLists.append(tile.geometry);
+    if (tile.texture)
+        deadTextures.append(tile.texture);
 }
 
 void TerrainStreamer::updateLevel(int levelIndex, double lat, double lon)
@@ -718,12 +816,24 @@ void TerrainStreamer::buildTile(TTile &tile, const QImage &image, int sourceZoom
     }
 }
 
+TerrainStreamer::ProjectedVertex TerrainStreamer::projectVertex(const float *p, double cs, double sn) const
+{
+    const double x = p[0] + mapNorth, z = p[2] + mapEast;
+    const qglviewer::Vec chart(x * cs + z * sn, p[1], -x * sn + z * cs);
+    const auto normal = projection.rotate(chart.x, chart.z, {p[3] * cs + p[5] * sn, p[4], -p[3] * sn + p[5] * cs});
+    const auto point = projection.project(chart);
+    const auto skirt = point - SKIRT_DEPTH * projection.rotate(chart.x, chart.z, {0, 1, 0});
+    return {QVector3D(point.x, point.y, point.z), QVector3D(normal.x, normal.y, normal.z),
+            QVector3D(skirt.x, skirt.y, skirt.z)};
+}
+
 GLuint TerrainStreamer::compileRegion(const TTile &tile, const QVector<ProjectedVertex> &projected,
-                                     int i0, int i1, int j0, int j1, bool textured)
+                                     int i0, int i1, int j0, int j1, bool textured, bool detail)
 {
     const int g = tile.g;
     const float *v = tile.vertices.constData();
     const float inv = 1.0f / float(g - 1);
+    const double cs = std::cos(mapAngle), sn = std::sin(mapAngle);
     auto vertex = [&](int i, int j, bool skirt)
     {
         const float *p = v + (i * g + j) * 9;
@@ -731,10 +841,13 @@ GLuint TerrainStreamer::compileRegion(const TTile &tile, const QVector<Projected
         {
             // снимок модулируется освещением - цвет вершины белый
             glColor3f(1.0f, 1.0f, 1.0f);
-            glTexCoord2f(j * inv, i * inv);
+            if (detail)
+                glTexCoord2f(float(j - j0) / (j1 - j0), float(i - i0) / (i1 - i0));
+            else
+                glTexCoord2f(j * inv, i * inv);
         }else
             glColor3fv(p + 6);
-        const auto &position = projected[i * g + j];
+        const auto &position = detail ? projectVertex(p, cs, sn) : projected[i * g + j];
         const auto &point = skirt ? position.skirt : position.point;
         glNormal3f(position.normal.x(), position.normal.y(), position.normal.z());
         glVertex3f(point.x(), point.y(), point.z());
@@ -750,6 +863,10 @@ GLuint TerrainStreamer::compileRegion(const TTile &tile, const QVector<Projected
             vertex(i + 1, j, false);
         }
         glEnd();
+    }
+    if (detail) {
+        glEndList();
+        return list;
     }
     // "юбки" по четырем краям блока закрывают щели на стыках
     glBegin(GL_QUAD_STRIP);
@@ -773,18 +890,8 @@ void TerrainStreamer::compileTile(TTile &tile, bool textured)
     const double cs = cos(mapAngle), sn = sin(mapAngle);
     QVector<ProjectedVertex> projected;
     projected.reserve(tile.g * tile.g);
-    for (int i = 0; i < tile.vertices.size(); i += 9) {
-        const float *p = tile.vertices.constData() + i;
-        const double x = p[0] + mapNorth, z = p[2] + mapEast;
-        const qglviewer::Vec chart(x * cs + z * sn, p[1], -x * sn + z * cs);
-        const auto normal = projection.rotate(chart.x, chart.z,
-                                             {p[3] * cs + p[5] * sn, p[4], -p[3] * sn + p[5] * cs});
-        const auto point = projection.project(chart);
-        const auto skirt = point - SKIRT_DEPTH * projection.rotate(chart.x, chart.z, {0, 1, 0});
-        projected.append({QVector3D(point.x, point.y, point.z),
-                          QVector3D(normal.x, normal.y, normal.z),
-                          QVector3D(skirt.x, skirt.y, skirt.z)});
-    }
+    for (int i = 0; i < tile.vertices.size(); i += 9)
+        projected.append(projectVertex(tile.vertices.constData() + i, cs, sn));
     const int blocks = levels[tile.level].blocks;
     const int cellsPerBlock = (tile.g - 1) / blocks;
     QVector<GLuint> &lists = textured ? tile.listTex : tile.listColor;
@@ -795,6 +902,22 @@ void TerrainStreamer::compileTile(TTile &tile, bool textured)
                                        bi * cellsPerBlock, (bi + 1) * cellsPerBlock,
                                        bj * cellsPerBlock, (bj + 1) * cellsPerBlock,
                                        textured));
+}
+
+static GLuint uploadTerrainTexture(const QImage &image)
+{
+    const auto img = image.convertToFormat(QImage::Format_RGBA8888);
+    GLuint texture = 0;
+    glGenTextures(1, &texture);
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_GENERATE_MIPMAP, GL_TRUE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, img.width(), img.height(), 0, GL_RGBA, GL_UNSIGNED_BYTE, img.constBits());
+    glBindTexture(GL_TEXTURE_2D, 0);
+    return texture;
 }
 
 void TerrainStreamer::drawTile(TTile &tile, const QSet<qint64> *covered, int &compileBudget)
@@ -812,17 +935,7 @@ void TerrainStreamer::drawTile(TTile &tile, const QSet<qint64> *covered, int &co
     if(imageryEnabled && tile.texture == 0 && tile.imagePending == 0 &&
        !tile.image.isNull() && compileBudget > 0)
     {
-        const QImage img = tile.image.convertToFormat(QImage::Format_RGBA8888);
-        glGenTextures(1, &tile.texture);
-        glBindTexture(GL_TEXTURE_2D, tile.texture);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_GENERATE_MIPMAP, GL_TRUE);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, img.width(), img.height(), 0,
-                     GL_RGBA, GL_UNSIGNED_BYTE, img.constBits());
-        glBindTexture(GL_TEXTURE_2D, 0);
+        tile.texture = uploadTerrainTexture(tile.image);
         tile.image = QImage();
         compileBudget--;
     }
@@ -858,6 +971,50 @@ void TerrainStreamer::drawTile(TTile &tile, const QSet<qint64> *covered, int &co
     }
 }
 
+void TerrainStreamer::drawSasDetail(int &compileBudget)
+{
+    if (!imageryEnabled || sasDetails.isEmpty())
+        return;
+    const auto &near = levels[0];
+    const int subdivisions = 1 << (SAS_DETAIL_ZOOM - near.zoom);
+    glPushAttrib(GL_ENABLE_BIT | GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_TEXTURE_BIT | GL_POLYGON_BIT);
+    glEnable(GL_TEXTURE_2D);
+    glEnable(GL_ALPHA_TEST);
+    glAlphaFunc(GL_GREATER, 0.5f);
+    glEnable(GL_POLYGON_OFFSET_FILL);
+    glPolygonOffset(-1.0f, -1.0f);
+    glDepthMask(GL_FALSE);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+    for (auto &detail : sasDetails) {
+        if (!detail.texture && detail.image.isNull())
+            continue;
+        const auto terrain = near.tiles.constFind(key(detail.x / subdivisions, detail.y / subdivisions));
+        if (terrain == near.tiles.cend() || terrain->listColor.isEmpty())
+            continue;
+        if (detail.geometryVersion != terrain->geometryVersion && detail.geometry) {
+            glDeleteLists(detail.geometry, 1);
+            detail.geometry = 0;
+        }
+        if (!detail.geometry && compileBudget > 0) {
+            if (!detail.texture) {
+                detail.texture = uploadTerrainTexture(detail.image);
+                detail.image = {};
+            }
+            const int cells = (terrain->g - 1) / subdivisions;
+            const int i = (detail.y % subdivisions) * cells;
+            const int j = (detail.x % subdivisions) * cells;
+            detail.geometry = compileRegion(*terrain, {}, i, i + cells, j, j + cells, true, true);
+            detail.geometryVersion = terrain->geometryVersion;
+            --compileBudget;
+        }
+        if (detail.texture && detail.geometry) {
+            glBindTexture(GL_TEXTURE_2D, detail.texture);
+            glCallList(detail.geometry);
+        }
+    }
+    glPopAttrib();
+}
+
 void TerrainStreamer::draw()
 {
     for(GLuint list : deadLists)
@@ -879,4 +1036,5 @@ void TerrainStreamer::draw()
     // дальний слой - только там, где нет ближних тайлов
     for(auto it = levels[1].tiles.begin(); it != levels[1].tiles.end(); ++it)
         drawTile(*it, &drawnNear, budget);
+    drawSasDetail(budget);
 }
