@@ -17,6 +17,13 @@ bool inRange(double value, double minimum, double maximum)
 {
     return value >= minimum && value <= maximum;
 }
+
+void readControl(const QJsonObject &position, const QString &key, float &state, float min, float max)
+{
+    const double value = position.value(key).toDouble(unavailable);
+    if (std::isfinite(value))
+        state = float(qBound(double(min), value, double(max)));
+}
 }
 
 bool NpuTelemetry::start()
@@ -40,6 +47,8 @@ bool NpuTelemetry::read(qint64 nowMs, TSendVehicleVisSimple &aircraft)
 
         const double latRad = qDegreesToRadians(latitude);
         const double lonRad = qDegreesToRadians(longitude);
+        if (!isCurrent(nowMs))
+            controls_.rpm = 0.0f;
         if (!hasPosition()) {
             last_.id = aircraftId;
             last_.code = aircraftModelCode;
@@ -56,12 +65,37 @@ bool NpuTelemetry::read(qint64 nowMs, TSendVehicleVisSimple &aircraft)
         const auto heading = position.value(QStringLiteral("heading")).toDouble(unavailable);
         const auto pitch = position.value(QStringLiteral("pitch")).toDouble(unavailable);
         const auto roll = position.value(QStringLiteral("roll")).toDouble(unavailable);
-        if (inRange(heading, 0.0, 360.0))
+        if (inRange(heading, 0.0, 360.0)) {
             last_.psi = -qDegreesToRadians(heading); // The scene uses X north, Y up and Z east.
-        if (inRange(pitch, -90.0, 90.0))
+            headingMs_ = nowMs;
+        }
+        if (inRange(pitch, -90.0, 90.0)) {
             last_.tan = qDegreesToRadians(pitch);
-        if (inRange(roll, -180.0, 180.0))
+            pitchMs_ = nowMs;
+        }
+        if (inRange(roll, -180.0, 180.0)) {
             last_.gamma = qDegreesToRadians(roll);
+            rollMs_ = nowMs;
+        }
+        const double speed = position.value(QStringLiteral("speed")).toDouble(unavailable);
+        if (std::isfinite(speed) && speed >= 0.0) {
+            last_.vc = speed;
+            speedMs_ = nowMs;
+        }
+        const QJsonValue gear = position.value(QStringLiteral("gear"));
+        if (gear.isBool())
+            controls_.gear = gear.toBool() ? 1.0f : 0.0f;
+        else
+            readControl(position, QStringLiteral("gear"), controls_.gear, 0.0f, 1.0f);
+        readControl(position, QStringLiteral("flaps"), controls_.flaps, 0.0f, 40.0f);
+        readControl(position, QStringLiteral("aileron"), controls_.aileron, -25.0f, 25.0f);
+        readControl(position, QStringLiteral("elevator"), controls_.elevator, -25.0f, 25.0f);
+        readControl(position, QStringLiteral("rudder"), controls_.rudder, -30.0f, 30.0f);
+        const double rpm = position.value(QStringLiteral("rpm")).toDouble(unavailable);
+        if (std::isfinite(rpm)) {
+            controls_.rpm = float(qBound(0.0, rpm, double(AircraftControls::maxPropellerRpm)));
+            rpmMs_ = nowMs;
+        }
         updated = true;
     }
     if (updated)

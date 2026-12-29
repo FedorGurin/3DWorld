@@ -4,7 +4,7 @@
 View3DTerrain::View3DTerrain(QWidget *parent):QGLWidget(parent)
 {
     dialog=new QFileDialog(this);
-    dialog->setFileMode(QFileDialog::AnyFile);
+    dialog->setFileMode(QFileDialog::ExistingFile);
     dialog->setNameFilter(("File with Height (*.asc)"));
     dialog->setDirectory(qApp->applicationDirPath());
     file    = new QFile;
@@ -70,8 +70,10 @@ bool View3DTerrain::openTerrainMap(QString nameFile)
 void View3DTerrain::slotAccepted()
 {
     QStringList list = dialog->selectedFiles();
-    if(list.isEmpty() == false)
+    if (!list.isEmpty() && QFileInfo(list[0]).isReadable()) {
+        emit localMapSelected();
         loadFile(list[0]);
+    }
 }
 void View3DTerrain::loadFile(const QString &fileName)
 {
@@ -90,6 +92,8 @@ void View3DTerrain::loadFile(const QString &fileName)
     requested = true;
     // файл открывает и читает сам поток разбора
     threadParser->setParserFile(mapH,fileName);
+    currentFile = fileName;
+    emit status(tr("Чтение карты %1").arg(QFileInfo(currentFile).fileName()));
 
     loadCompleate=false;
     threadParser->start(QThread::IdlePriority);
@@ -101,6 +105,9 @@ void View3DTerrain::slotThreadFinished()
         return;
     loadCompleate = (mapH->dataVectors.isEmpty() == false);
     version++;
+    const QString name = QFileInfo(currentFile).fileName();
+    emit status(loadCompleate ? tr("Карта высот загружена: %1").arg(name)
+                              : tr("Не удалось прочитать карту высот: %1").arg(name));
     if(pendingFile.isEmpty() == false)
     {
         // сигнал finished приходит до полной остановки потока

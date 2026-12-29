@@ -38,6 +38,22 @@ int main(int argc, char *argv[])
             QStringList v = QString::fromLocal8Bit(argv[++i]).split(",");
             if(v.size() >= 2)
                 area3D->startTerrainStreaming(v[0].toDouble(), v[1].toDouble());
+        }else if (arg == QStringLiteral("--buildings")) {
+            if (i + 1 >= argc || !area3D->loadBuildings(QString::fromLocal8Bit(argv[++i])))
+                return 2;
+        }else if (arg == QStringLiteral("--sky-utc")) {
+            if (i + 1 >= argc) {
+                qCritical("--sky-utc requires an ISO date and time");
+                return 2;
+            }
+            QDateTime time = QDateTime::fromString(QString::fromLocal8Bit(argv[++i]), Qt::ISODate);
+            if (!time.isValid()) {
+                qCritical("Invalid --sky-utc date, expected YYYY-MM-DDTHH:MM:SSZ");
+                return 2;
+            }
+            if (time.timeSpec() == Qt::LocalTime)
+                time.setTimeSpec(Qt::UTC);
+            area3D->showAstronomicalTime(time);
         }else if (arg == QStringLiteral("--npu")) {
             npu = true;
         }else if (arg == QStringLiteral("--visualvar-settings")) {
@@ -48,6 +64,8 @@ int main(int argc, char *argv[])
             settingsFile = QFileInfo(QString::fromLocal8Bit(argv[++i])).absoluteFilePath();
         }else if (arg == QStringLiteral("--offline-tiles")) {
             offlineTiles = true;
+        }else if (arg == QStringLiteral("--online-tiles")) {
+            offlineTiles = false;
         }else if (arg == QStringLiteral("--terrain-cache")) {
             if (i + 1 >= argc) {
                 qCritical("--terrain-cache requires the Terrarium tiles directory");

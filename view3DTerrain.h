@@ -88,6 +88,7 @@ private:
     ThreadParser *threadParser;
     //! карта, которую нужно загрузить после окончания текущей загрузки
     QString pendingFile;
+    QString currentFile;
     bool requested;
     //! загрузка карты из файла
     void loadFile(const QString &fileName);
@@ -105,6 +106,7 @@ public slots:
 signals:
     //! состояние загрузки рельефа (для окна настроек)
     void status(const QString &text);
+    void localMapSelected();
 private slots:
     void slotDownloadProgress(int done, int total);
     void slotDownloadFailed(const QString &message);

@@ -4,6 +4,18 @@
 
 #include "globalData.h"
 
+struct AircraftControls
+{
+    static constexpr int maxPropellerRpm = 10000;
+
+    float gear = 0.0f;
+    float flaps = 0.0f;
+    float aileron = 0.0f;
+    float elevator = 0.0f;
+    float rudder = 0.0f;
+    float rpm = 0.0f;
+};
+
 class NpuTelemetry
 {
 public:
@@ -17,9 +29,17 @@ public:
     bool active() const { return socket_.state() == QAbstractSocket::BoundState; }
     bool hasPosition() const { return lastPositionMs_ >= 0; }
     bool isCurrent(qint64 nowMs) const { return hasPosition() && nowMs - lastPositionMs_ < timeoutMs; }
+    const AircraftControls &controls() const {return controls_;}
+    bool hasHeading(qint64 nowMs) const {return headingMs_ >= 0 && nowMs - headingMs_ < timeoutMs;}
+    bool hasPitch(qint64 nowMs) const {return pitchMs_ >= 0 && nowMs - pitchMs_ < timeoutMs;}
+    bool hasRoll(qint64 nowMs) const {return rollMs_ >= 0 && nowMs - rollMs_ < timeoutMs;}
+    bool hasSpeed(qint64 nowMs) const {return speedMs_ >= 0 && nowMs - speedMs_ < timeoutMs;}
+    bool hasPropellerRpm(qint64 nowMs) const {return rpmMs_ >= 0 && nowMs - rpmMs_ < timeoutMs;}
 
 private:
     QUdpSocket socket_;
     qint64 lastPositionMs_ = -1;
+    qint64 headingMs_ = -1, pitchMs_ = -1, rollMs_ = -1, speedMs_ = -1, rpmMs_ = -1;
     TSendVehicleVisSimple last_{};
+    AircraftControls controls_;
 };

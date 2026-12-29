@@ -19,6 +19,7 @@ INCLUDEPATH *= $$PWD
 DEPENDPATH  *= $$PWD
 
 unix {
+        LIBS *= -lGLU
         system_qglviewer {
                 # системная библиотека libQGLViewer (qmake CONFIG+=system_qglviewer);
                 # ее версия должна совпадать с заголовками в каталоге QGLViewer/
@@ -26,7 +27,6 @@ unix {
         } else {
                 # по умолчанию libQGLViewer собирается из исходников в QGLViewer/
                 include(QGLViewer/qglviewer_sources.pri)
-                LIBS *= -lGLU
         }
 }
 win32 {
@@ -65,6 +65,8 @@ SOURCES += main.cpp\
     view3DTerrain.cpp \
     view3DSky.cpp \
     view3DHud.cpp \
+    flightDisplay.cpp \
+    buildingMap.cpp \
     terrainDownloader.cpp \
     terrainStreamer.cpp \
     visualvartiles.cpp \
@@ -80,7 +82,10 @@ HEADERS  += \
 OBJ_Loader.h \
     view3DTerrain.h \
     view3DSky.h \
+    brightstarcatalog.inc \
     view3DHud.h \
+    flightDisplay.h \
+    buildingMap.h \
     terrainDownloader.h \
     terrainStreamer.h \
     visualvartiles.h \

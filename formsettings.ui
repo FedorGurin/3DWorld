@@ -22,6 +22,12 @@
         <string>Настройки</string>
        </property>
        <layout class="QGridLayout" name="gridLayout">
+        <item row="0" column="1">
+         <widget class="QCheckBox" name="checkBoxGroundTrack">
+          <property name="text"><string>проекция траектории</string></property>
+          <property name="checked"><bool>true</bool></property>
+         </widget>
+        </item>
         <item row="0" column="0">
          <widget class="QCheckBox" name="checkBoxVertLine">
           <property name="text">
@@ -64,6 +70,11 @@
           <property name="checked">
            <bool>false</bool>
           </property>
+         </widget>
+        </item>
+        <item row="5" column="1">
+         <widget class="QPushButton" name="pushButtonFlightDisplay">
+          <property name="text"><string>Пилотажный экран</string></property>
          </widget>
         </item>
         <item row="5" column="0">
@@ -335,8 +346,88 @@
         <item row="0" column="1">
          <widget class="QPushButton" name="pushButtonLoadLand">
           <property name="text">
-           <string>ландшафт</string>
+           <string>Открыть карту высот (.asc)</string>
           </property>
+         </widget>
+        </item>
+       </layout>
+      </widget>
+     </item>
+     <item>
+      <widget class="QGroupBox" name="groupBoxAircraft">
+       <property name="title"><string>Самолёт НПУ</string></property>
+       <layout class="QGridLayout" name="gridAircraft">
+        <item row="0" column="0" colspan="2"><widget class="QCheckBox" name="checkBoxAircraftPreview">
+         <property name="text"><string>Ручная проверка анимации</string></property>
+        </widget></item>
+        <item row="1" column="0" colspan="2"><widget class="QCheckBox" name="checkBoxGearDown">
+         <property name="text"><string>Выпустить шасси</string></property>
+        </widget></item>
+        <item row="2" column="0" colspan="2"><widget class="QCheckBox" name="checkBoxNavigationLights">
+         <property name="text"><string>Бортовые аэронавигационные огни (БАНО)</string></property>
+         <property name="checked"><bool>true</bool></property>
+        </widget></item>
+        <item row="3" column="0"><widget class="QLabel" name="labelFlaps">
+         <property name="text"><string>Закрылки</string></property>
+        </widget></item>
+        <item row="3" column="1"><widget class="QSpinBox" name="spinFlaps">
+         <property name="minimum"><number>0</number></property>
+         <property name="maximum"><number>40</number></property>
+         <property name="suffix"><string>°</string></property>
+        </widget></item>
+        <item row="4" column="0"><widget class="QLabel" name="labelAileron">
+         <property name="text"><string>Элероны</string></property>
+        </widget></item>
+        <item row="4" column="1"><widget class="QSpinBox" name="spinAileron">
+         <property name="minimum"><number>-25</number></property>
+         <property name="maximum"><number>25</number></property>
+         <property name="suffix"><string>°</string></property>
+        </widget></item>
+        <item row="5" column="0"><widget class="QLabel" name="labelElevator">
+         <property name="text"><string>Руль высоты</string></property>
+        </widget></item>
+        <item row="5" column="1"><widget class="QSpinBox" name="spinElevator">
+         <property name="minimum"><number>-25</number></property>
+         <property name="maximum"><number>25</number></property>
+         <property name="suffix"><string>°</string></property>
+        </widget></item>
+        <item row="6" column="0"><widget class="QLabel" name="labelRudder">
+         <property name="text"><string>Руль направления</string></property>
+        </widget></item>
+        <item row="6" column="1"><widget class="QSpinBox" name="spinRudder">
+         <property name="minimum"><number>-30</number></property>
+         <property name="maximum"><number>30</number></property>
+         <property name="suffix"><string>°</string></property>
+        </widget></item>
+        <item row="7" column="0"><widget class="QLabel" name="labelPropellerRpm">
+         <property name="text"><string>Обороты винта</string></property>
+         <property name="buddy"><cstring>spinPropellerRpm</cstring></property>
+        </widget></item>
+        <item row="7" column="1"><widget class="QSpinBox" name="spinPropellerRpm">
+         <property name="singleStep"><number>50</number></property>
+         <property name="suffix"><string> об/мин</string></property>
+        </widget></item>
+       </layout>
+      </widget>
+     </item>
+     <item>
+      <widget class="QGroupBox" name="groupBoxAstronomy">
+       <property name="title"><string>Небо</string></property>
+       <layout class="QGridLayout" name="gridAstronomy">
+        <item row="0" column="0" colspan="2">
+         <widget class="QCheckBox" name="checkBoxStars">
+          <property name="text"><string>Освещение по времени суток и звёзды</string></property>
+         </widget>
+        </item>
+        <item row="1" column="0">
+         <widget class="QCheckBox" name="checkBoxFixedSkyTime">
+          <property name="text"><string>Задать время UTC</string></property>
+         </widget>
+        </item>
+        <item row="1" column="1">
+         <widget class="QDateTimeEdit" name="dateTimeSky">
+          <property name="displayFormat"><string>dd.MM.yyyy HH:mm</string></property>
+          <property name="calendarPopup"><bool>true</bool></property>
          </widget>
         </item>
        </layout>
@@ -345,7 +436,7 @@
      <item>
       <widget class="QGroupBox" name="groupBoxTerrainOnline">
        <property name="title">
-        <string>Рельеф из интернета</string>
+        <string>Рельеф и спутниковая карта</string>
        </property>
        <layout class="QGridLayout" name="gridLayoutTerrainOnline">
         <item row="0" column="0">
@@ -391,7 +482,46 @@
          <widget class="QCheckBox" name="checkBoxImagery"><property name="text"><string>спутниковые снимки</string></property><property name="checked"><bool>true</bool></property></widget>
         </item>
         <item row="4" column="0" colspan="4">
+         <widget class="QComboBox" name="comboTerrainSource">
+          <item><property name="text"><string>Через интернет</string></property></item>
+          <item><property name="text"><string>Предзагруженная карта</string></property></item>
+         </widget>
+        </item>
+        <item row="5" column="0" colspan="2">
+         <widget class="QPushButton" name="pushButtonVisualVar">
+          <property name="text"><string>Настройки карты…</string></property>
+          <property name="toolTip"><string>Файл visualvar.json с каталогом растровых тайлов SAS.Planet</string></property>
+         </widget>
+        </item>
+        <item row="5" column="2" colspan="2">
+         <widget class="QPushButton" name="pushButtonElevation">
+          <property name="text"><string>Папка высот…</string></property>
+          <property name="toolTip"><string>Каталог PNG-тайлов Terrarium в формате z/x/y.png</string></property>
+         </widget>
+        </item>
+        <item row="6" column="0" colspan="4">
          <widget class="QLabel" name="labelTerrainStatus"><property name="wordWrap"><bool>true</bool></property></widget>
+        </item>
+        <item row="7" column="0" colspan="4">
+         <widget class="QCheckBox" name="checkBoxVectorMap">
+          <property name="text"><string>Загружать векторную карту</string></property>
+          <property name="toolTip"><string>При отключении новые файлы GeoJSON не читаются. Уже загруженные данные остаются в памяти.</string></property>
+          <property name="checked"><bool>true</bool></property>
+         </widget>
+        </item>
+        <item row="8" column="0" colspan="2">
+         <widget class="QCheckBox" name="checkBoxBuildings">
+          <property name="text"><string>Показывать дома</string></property>
+          <property name="checked"><bool>true</bool></property>
+         </widget>
+        </item>
+        <item row="8" column="2" colspan="2">
+         <widget class="QPushButton" name="pushButtonBuildings">
+          <property name="text"><string>Выбрать GeoJSON…</string></property>
+         </widget>
+        </item>
+        <item row="9" column="0" colspan="4">
+         <widget class="QLabel" name="labelBuildingStatus"><property name="wordWrap"><bool>true</bool></property></widget>
         </item>
        </layout>
       </widget>

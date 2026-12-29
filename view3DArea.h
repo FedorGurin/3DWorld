@@ -17,6 +17,8 @@
 #include "view3DTerrain.h"
 #include "view3DSky.h"
 #include "view3DHud.h"
+#include "flightDisplay.h"
+#include "buildingMap.h"
 #include "terrainStreamer.h"
 #include "OBJ_Loader.h"
 #include "math_func.h"
@@ -31,11 +33,9 @@ typedef struct _TTrajectory
 {
     //! координаты точек: x, y, z подряд (для отрисовки массивом вершин)
     QVector<float> xyz;
-    //! цвет точек: r, g, b подряд
-    QVector<unsigned char> rgb;
     //! кол-во точек
     int size() const {return xyz.size() / 3;}
-    void clear() {xyz.clear(); rgb.clear();}
+    void clear() {xyz.clear();}
 }TTrajectory;
 
 //! структура описывающая строку с данными
@@ -49,10 +49,6 @@ typedef struct _TDataRow
     float scale;
     //! время, сек
     double time;
-    //! цвет
-    int r;
-    int g;
-    int b;
     //! координаты объекта, метры
     float x_g;
     float y_g;
@@ -73,6 +69,7 @@ typedef struct
     //! модели (0 - еще не созданы)
     GLuint displayList;
     GLuint transparentList;
+    QVector<GLuint> animatedLists;
     //! масштаб модели к реальным размерам, б/р
     float scale;
     //! радиус описанной сферы модели (в единицах файла)
@@ -91,7 +88,7 @@ public:
     //! обновление указателя на объект камеры (после изменения списка объектов)
     void refreshCameraObject();
     //! добавление точки в траекторию объекта
-    void appendTrajectoryPoint(int id,float x,float y,float z,int r,int g,int b);
+    void appendTrajectoryPoint(int id, float x, float y, float z);
     //! запись сеанса в файл и воспроизведение записи
     void startRecording(const QString &fileName);
     void startPlayback(const QString &fileName);
@@ -138,7 +135,7 @@ public:
     //! отрисовка траектории за объектом
     void drawTrajectory();
     //! отрисовка строки состояния
-    void drawStateLine();
+    void drawStateLine(double sceneRange);
     void drawVecLine();
     //! разбор текстового файла
     void parserTXTFile();
@@ -156,6 +153,8 @@ public:
         setTerrainStreaming(true, lat, lon);
     }
     bool startNpuTelemetry();
+    bool loadBuildings(const QString &path);
+    void showAstronomicalTime(const QDateTime &time) {setting->showAstronomicalTime(time);}
     void setLocalTileSettings(const QString &settingsFile, bool offline, const QString &elevationDirectory);
     //! статус загрузки модели из файла
     void statusLoad(bool);
@@ -242,6 +241,8 @@ private:
     bool dataFromTXTFile;
     //! признак отрисовки вертикальных линий
     bool vertLine;
+    bool groundTrack = true;
+    double groundSurface(double x, double z, bool *hasElevation = nullptr) const;
     //! признак отрисовки информации в основном окне
     bool info;
     //! признак отрисовки ландшафта
@@ -300,14 +301,30 @@ private:
     View3DTerrain *terrain;
     //! небо: купол, солнце, облака
     View3DSky skyView;
+    bool astronomicalSky = false;
+    QDateTime fixedSkyTime;
+    void updateObservation();
     //! индикатор на лобовом стекле
     View3DHud hud;
+    FlightDisplay *flightDisplay = nullptr;
+    void toggleFlightDisplay();
+    void updateFlightDisplay();
     //! подгрузка рельефа вокруг камеры по ходу полета
     TerrainStreamer *streamer;
     //! признак подгрузки рельефа (вместо карты из файла)
     bool terrainStreaming;
+    bool offlineTerrain = false;
+    bool localTerrainMapSelected = false;
+    QString visualVarSettingsFile;
+    QString elevationDirectory;
     //! наложение спутниковых снимков на рельеф
     bool terrainImagery;
+    BuildingMap buildings;
+    QString buildingFile;
+    QString loadedBuildingFile;
+    bool loadVectorMap = true;
+    bool showBuildings = true;
+    void drawBuildings();
     //! текстура снимка карты из файла (0 - нет) и номер карты, для которой она создана
     GLuint terrainTexture;
     //! список отображения рельефа с текстурными координатами снимка
@@ -330,6 +347,12 @@ private:
     //! сетевое взаимодействие
     VisUDP net;
     NpuTelemetry npuTelemetry;
+    AircraftControls aircraftControls;
+    AircraftControls previewControls;
+    double propellerPhase = 0.0;
+    bool propellerBlurred = false;
+    bool manualAircraft = false;
+    bool navigationLights = true;
     void receiveNpuPosition(qint64 nowMs);
     //! положение ручек
     float horStick;

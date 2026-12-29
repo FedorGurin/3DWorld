@@ -29,6 +29,37 @@ static glm::vec3 mixColor(const glm::vec3 &a, const glm::vec3 &b, float t)
     return a + (b - a) * t;
 }
 
+namespace {
+constexpr double radians = M_PI / 180.0;
+constexpr qint64 j2000UtcMillis = 946728000000LL; // 2000-01-01 12:00 UTC
+
+struct CatalogStar {
+    float x, y, z, magnitude, colorIndex;
+};
+
+constexpr CatalogStar brightStars[] = {
+#include "brightstarcatalog.inc"
+};
+
+glm::dmat3 rotateEquatorialZ(double angle)
+{
+    const double c = cos(angle), s = sin(angle);
+    return glm::dmat3(c, s, 0, -s, c, 0, 0, 0, 1);
+}
+
+glm::dmat3 precessionFromJ2000(double centuries)
+{
+    // IAU 1976: координаты каталога переводим к средней дате наблюдения.
+    const double t = centuries, t2 = t * t, t3 = t2 * t;
+    const double arcseconds = radians / 3600.0;
+    const double zeta = (2306.2181 * t + 0.30188 * t2 + 0.017998 * t3) * arcseconds;
+    const double z = (2306.2181 * t + 1.09468 * t2 + 0.018203 * t3) * arcseconds;
+    const double theta = (2004.3109 * t - 0.42665 * t2 - 0.041833 * t3) * arcseconds;
+    const double c = cos(theta), s = sin(theta);
+    return rotateEquatorialZ(z) * glm::dmat3(c, 0, s, 0, 1, 0, -s, 0, c) * rotateEquatorialZ(zeta);
+}
+}
+
 //! целочисленный хеш для узлов решетки шума
 static float latticeValue(int x, int y, int seed)
 {
@@ -67,7 +98,45 @@ View3DSky::View3DSky()
     // солнце: азимут 315 град, угол места 20 град (видно из начального положения камеры)
     const float az = 315.0f * float(M_PI) / 180.0f;
     const float el = 20.0f  * float(M_PI) / 180.0f;
-    sunDir = glm::normalize(glm::vec3(cosf(el) * cosf(az), sinf(el), cosf(el) * sinf(az)));
+    fixedSunDir = glm::normalize(glm::vec3(cosf(el) * cosf(az), sinf(el), cosf(el) * sinf(az)));
+    sunDir = fixedSunDir;
+}
+
+void View3DSky::setObservation(bool astronomical, double lat, double lon, qint64 utcMillis)
+{
+    if (!astronomical) {
+        sunDir = fixedSunDir;
+        daylightFactor = 1.0f;
+        starVisibility = 0.0f;
+        twilight = 0.0f;
+        return;
+    }
+
+    const double days = (utcMillis - j2000UtcMillis) / 86400000.0;
+    const double centuries = days / 36525.0;
+    const double sidereal = remainder(280.46061837 + 360.98564736629 * days
+        + 0.000387933 * centuries * centuries - centuries * centuries * centuries / 38710000.0
+        + lon, 360.0) * radians;
+    const double sl = sin(lat * radians), cl = cos(lat * radians);
+    const double sh = sin(sidereal), ch = cos(sidereal);
+    // Оси сцены совпадают с локальными направлениями: север, зенит, восток.
+    const glm::dmat3 horizon(-sl * ch, cl * ch, -sh,
+                              -sl * sh, cl * sh, ch,
+                              cl, sl, 0);
+    starsToHorizon = horizon * precessionFromJ2000(centuries);
+
+    // Видимое положение Солнца для освещения и сумерек.
+    const double anomaly = remainder(357.528 + 0.9856003 * days, 360.0) * radians;
+    const double ecliptic = (remainder(280.460 + 0.9856474 * days, 360.0)
+                            + 1.915 * sin(anomaly) + 0.020 * sin(2.0 * anomaly)) * radians;
+    const double obliquity = (23.439 - 0.0000004 * days) * radians;
+    sunDir = glm::vec3(horizon * glm::dvec3(cos(ecliptic),
+                                          sin(ecliptic) * cos(obliquity),
+                                          sin(ecliptic) * sin(obliquity)));
+    daylightFactor = smooth(clamp01((sunDir.y + 0.21f) / 0.30f));
+    starVisibility = smooth(clamp01((-sunDir.y - 0.08f) / 0.20f));
+    twilight = smooth(clamp01((0.26f - sunDir.y) / 0.23f))
+             * smooth(clamp01((sunDir.y + 0.22f) / 0.22f));
 }
 
 void View3DSky::init()
@@ -113,7 +182,17 @@ void View3DSky::init()
     glBindTexture(GL_TEXTURE_2D, 0);
 }
 
-glm::vec3 View3DSky::skyColor(float sinElevation, float altitude) const
+glm::vec3 View3DSky::sunTint() const
+{
+    return mixColor(glm::vec3(1.0f), glm::vec3(1.0f, 0.64f, 0.41f), twilight);
+}
+
+float View3DSky::directSunlight() const
+{
+    return smooth(clamp01((sunDir.y + 0.008f) / 0.10f));
+}
+
+glm::vec3 View3DSky::skyColor(float sinElevation, float altitude, float sunward) const
 {
     // с ростом высоты небо темнеет
     float k = clamp01(altitude / 25000.0f);
@@ -123,10 +202,19 @@ glm::vec3 View3DSky::skyColor(float sinElevation, float altitude) const
                                        glm::vec3(0.45f, 0.62f, 0.90f), k);
     const glm::vec3 haze(0.55f, 0.64f, 0.74f);
 
-    if(sinElevation >= 0.0f)
-        return mixColor(horizon, zenith, powf(sinElevation, 0.45f));
-    // ниже горизонта - дымка (обычно закрыта рельефом)
-    return mixColor(horizon, haze, clamp01(-sinElevation * 4.0f));
+    const float elevation = powf(qMax(0.0f, sinElevation), 0.45f);
+    const glm::vec3 daytime = sinElevation >= 0.0f ? mixColor(horizon, zenith, elevation)
+                                                   : mixColor(horizon, haze, clamp01(-sinElevation * 4.0f));
+    const glm::vec3 night = mixColor(glm::vec3(0.022f, 0.036f, 0.062f),
+                                    glm::vec3(0.005f, 0.009f, 0.025f), elevation);
+    const glm::vec3 base = mixColor(night, daytime, daylightFactor);
+    if (twilight <= 0.0f)
+        return base;
+    const float band = 1.0f - smooth(clamp01(fabsf(sinElevation) / 0.57f));
+    const float glow = twilight * band * (0.20f + 0.52f * powf(clamp01(sunward), 3.0f));
+    const glm::vec3 sunset = mixColor(glm::vec3(0.41f, 0.22f, 0.33f), glm::vec3(0.98f, 0.40f, 0.14f),
+                                     clamp01(sunward));
+    return mixColor(base, sunset, glow);
 }
 
 void View3DSky::drawDome(const glm::vec3 &cameraPos, float radius)
@@ -137,7 +225,7 @@ void View3DSky::drawDome(const glm::vec3 &cameraPos, float radius)
     const float elMin = -20.0f * float(M_PI) / 180.0f;
     const float elMax = float(M_PI) / 2.0f;
 
-    glPushAttrib(GL_ENABLE_BIT | GL_DEPTH_BUFFER_BIT | GL_COLOR_BUFFER_BIT | GL_CURRENT_BIT);
+    glPushAttrib(GL_ENABLE_BIT | GL_DEPTH_BUFFER_BIT | GL_COLOR_BUFFER_BIT | GL_CURRENT_BIT | GL_POINT_BIT);
     glDisable(GL_DEPTH_TEST);
     glDepthMask(GL_FALSE);
     glDisable(GL_LIGHTING);
@@ -153,16 +241,20 @@ void View3DSky::drawDome(const glm::vec3 &cameraPos, float radius)
     {
         float el0 = elMin + (elMax - elMin) * i / stacks;
         float el1 = elMin + (elMax - elMin) * (i + 1) / stacks;
-        glm::vec3 c0 = skyColor(sinf(el0), cameraPos.y);
-        glm::vec3 c1 = skyColor(sinf(el1), cameraPos.y);
+        const float sin0 = sinf(el0), sin1 = sinf(el1);
+        const float cos0 = cosf(el0), cos1 = cosf(el1);
         glBegin(GL_QUAD_STRIP);
         for(int j = 0; j <= slices; j++)
         {
             float az = 2.0f * float(M_PI) * j / slices;
+            const float ca = cosf(az), sa = sinf(az);
+            const float sunward = ca * sunDir.x + sa * sunDir.z;
+            const glm::vec3 c0 = skyColor(sin0, cameraPos.y, sunward);
+            const glm::vec3 c1 = skyColor(sin1, cameraPos.y, sunward);
             glColor3f(c1.r, c1.g, c1.b);
-            glVertex3f(radius * cosf(el1) * cosf(az), radius * sinf(el1), radius * cosf(el1) * sinf(az));
+            glVertex3f(radius * cos1 * ca, radius * sin1, radius * cos1 * sa);
             glColor3f(c0.r, c0.g, c0.b);
-            glVertex3f(radius * cosf(el0) * cosf(az), radius * sinf(el0), radius * cosf(el0) * sinf(az));
+            glVertex3f(radius * cos0 * ca, radius * sin0, radius * cos0 * sa);
         }
         glEnd();
     }
@@ -178,22 +270,60 @@ void View3DSky::drawDome(const glm::vec3 &cameraPos, float radius)
     }
     glEnd();
 
-    // солнце: ореол и диск в плоскости, перпендикулярной направлению на солнце
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    if (starVisibility > 0.0f)
+        drawStars(radius * 0.98f);
+    if (sunDir.y > -0.02f)
+        drawSun(radius);
+
+    glPopMatrix();
+    glPopAttrib();
+}
+
+void View3DSky::drawStars(float radius) const
+{
+    glEnable(GL_POINT_SMOOTH);
+    const float sizes[] = {3.2f, 2.4f, 1.75f, 1.25f};
+    const float magnitudeLimits[] = {1.5f, 3.0f, 4.4f, 6.0f};
+    const CatalogStar *star = brightStars;
+    const CatalogStar *end = brightStars + sizeof(brightStars) / sizeof(*brightStars);
+    for (int group = 0; group < 4; ++group) {
+        glPointSize(sizes[group]);
+        glBegin(GL_POINTS);
+        while (star != end && star->magnitude <= magnitudeLimits[group]) {
+            const glm::vec3 direction(starsToHorizon * glm::dvec3(star->x, star->y, star->z));
+            if (direction.y > 0.0f) {
+                const float extinction = smooth(clamp01(direction.y / 0.18f));
+                const float brightness = clamp01((6.6f - star->magnitude) / 5.0f);
+                const float tint = clamp01((star->colorIndex + 0.25f) / 1.8f);
+                glColor4f(0.76f + 0.24f * tint, 0.86f - 0.12f * tint,
+                          1.0f - 0.40f * tint, starVisibility * brightness * extinction);
+                glVertex3f(radius * direction.x, radius * direction.y, radius * direction.z);
+            }
+            ++star;
+        }
+        glEnd();
+    }
+}
+
+void View3DSky::drawSun(float radius) const
+{
+    // Ореол и диск в плоскости, перпендикулярной направлению на Солнце.
     glm::vec3 up = fabsf(sunDir.y) < 0.99f ? glm::vec3(0, 1, 0) : glm::vec3(1, 0, 0);
     glm::vec3 u = glm::normalize(glm::cross(sunDir, up));
     glm::vec3 v = glm::cross(u, sunDir);
     glm::vec3 c = sunDir * (radius * 0.95f);
-    const float sizes[2]  = {0.18f, 0.028f};   // тангенс углового радиуса ореола и диска
+    const float sizes[2]  = {0.18f, 0.00465f};   // тангенс углового радиуса ореола, диск около 0,53°
     const float alphas[2] = {0.45f, 1.0f};
+    const glm::vec3 tint = sunTint();
     for(int layer = 0; layer < 2; layer++)
     {
         float r = radius * sizes[layer];
         glBegin(GL_TRIANGLE_FAN);
-        glColor4f(1.0f, 0.98f, 0.88f, alphas[layer]);
+        glColor4f(tint.r, 0.98f * tint.g, 0.88f * tint.b, alphas[layer]);
         glVertex3f(c.x, c.y, c.z);
-        glColor4f(1.0f, 0.95f, 0.80f, layer == 0 ? 0.0f : 0.9f);
+        glColor4f(tint.r, 0.95f * tint.g, 0.80f * tint.b, layer == 0 ? 0.0f : 0.9f);
         for(int j = 0; j <= 32; j++)
         {
             float a = 2.0f * float(M_PI) * j / 32;
@@ -203,8 +333,6 @@ void View3DSky::drawDome(const glm::vec3 &cameraPos, float radius)
         glEnd();
     }
 
-    glPopMatrix();
-    glPopAttrib();
 }
 
 void View3DSky::drawClouds(const glm::vec3 &cameraPos, float radius, double time)
@@ -248,10 +376,11 @@ void View3DSky::drawClouds(const glm::vec3 &cameraPos, float radius, double time
             float x0 = cameraPos.x + r0 * ca, z0 = cameraPos.z + r0 * sa;
             float x1 = cameraPos.x + r1 * ca, z1 = cameraPos.z + r1 * sa;
 
-            glColor4f(1.0f, 1.0f, 1.0f, a0);
+            const float cloudLight = 0.12f + 0.88f * daylightFactor;
+            glColor4f(cloudLight, cloudLight, cloudLight, a0);
             glTexCoord2f((x0 - baseX + windX) / CLOUD_TILE, (z0 - baseZ + windZ) / CLOUD_TILE);
             glVertex3f(x0, cloudHeight, z0);
-            glColor4f(1.0f, 1.0f, 1.0f, a1);
+            glColor4f(cloudLight, cloudLight, cloudLight, a1);
             glTexCoord2f((x1 - baseX + windX) / CLOUD_TILE, (z1 - baseZ + windZ) / CLOUD_TILE);
             glVertex3f(x1, cloudHeight, z1);
         }

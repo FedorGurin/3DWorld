@@ -41,6 +41,7 @@ public:
     bool imagery() const {return imageryEnabled;}
     void setLocalTiles(const VisualVarTiles &source, bool offline, const QString &elevationDirectory);
     QString imagerySource() const;
+    QString loadingStatus() const {return lastStatus;}
 
     //! адрес тайлов высот и снимков: {z}, {x}, {y} заменяются номерами тайла
     QString urlTemplate;
@@ -51,7 +52,7 @@ public:
     QString cacheDir;
 
     //! высота отрисованной поверхности в координатах карты, м
-    bool groundHeight(double x, double z, double &height) const;
+    bool groundHeight(double x, double z, double &height, bool includeFlat = false) const;
     //! доля воды среди загруженных точек дальнего уровня
     float waterFraction() const;
     //! кол-во загруженных и ожидаемых тайлов
@@ -116,6 +117,8 @@ private:
     //! запуск загрузки следующих тайлов из очереди
     void pump();
     void startRequest(const TRequest &r);
+    void loadRaster(const TRequest &r, TTile &tile);
+    void requestTile(const TRequest &r, const TTile &tile, const QString &url, const QString &path);
     //! построение сетки тайла из изображения высот
     void buildTile(TTile &tile, const QImage &image, int sourceZoom = -1);
     //! часть снимка готова
@@ -141,6 +144,8 @@ private:
     bool imageryEnabled;
     bool offlineTiles = false;
     QString elevationDirectory;
+    QString lastStatus;
+    QString heightError;
     VisualVarTiles visualVarTiles;
     quint64 nextTileSerial = 0;
 };

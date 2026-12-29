@@ -130,7 +130,10 @@ void TerrainStreamer::setLocalTiles(const VisualVarTiles &source, bool offline, 
 
 QString TerrainStreamer::imagerySource() const
 {
-    return visualVarTiles.isConfigured() ? tr("Локальные тайлы VisualVar / SAS.Planet") : imageryAttribution;
+    if (!visualVarTiles.isConfigured())
+        return imageryAttribution;
+    const QString local = tr("Локальные тайлы VisualVar / SAS.Planet");
+    return offlineTiles || imageryAttribution.isEmpty() ? local : local + " · " + imageryAttribution;
 }
 
 void TerrainStreamer::releaseGeometry(TTile &tile)
@@ -162,6 +165,12 @@ void TerrainStreamer::clear()
     }
     heightQueue.clear();
     imageQueue.clear();
+    lastStatus.clear();
+    heightError.clear();
+    for (QNetworkReply *reply : manager->findChildren<QNetworkReply *>()) {
+        if (reply->isRunning())
+            reply->abort();
+    }
 }
 
 QString TerrainStreamer::tilePath(int zoom, int x, int y) const
@@ -263,7 +272,7 @@ bool TerrainStreamer::hasImagery() const
     return false;
 }
 
-bool TerrainStreamer::groundHeight(double x, double z, double &height) const
+bool TerrainStreamer::groundHeight(double x, double z, double &height, bool includeFlat) const
 {
     const double lat = lat0 + x / EARTH_R * 180.0 / M_PI;
     if (qAbs(lat) > 85.05)
@@ -274,7 +283,8 @@ bool TerrainStreamer::groundHeight(double x, double z, double &height) const
         const double ty = latToTile(lat, level.zoom);
         const int tileX = int(tx) % (1 << level.zoom);
         const auto tile = level.tiles.constFind(key(tileX, int(ty)));
-        if (tile == level.tiles.cend() || tile->elevationZoom < 0 || tile->listColor.isEmpty())
+        if (tile == level.tiles.cend() || tile->listColor.isEmpty() ||
+            (!includeFlat && tile->elevationZoom < 0))
             continue;
 
         // Используем тот же диагональный разрез ячейки, что и при отрисовке.
@@ -403,13 +413,19 @@ void TerrainStreamer::pump()
         const TRequest r = loadImage ? imageQueue.takeFirst() : heightQueue.takeFirst();
         startRequest(r);
     }
-    const int pending = pendingCount();
-    if(pending > 0)
-        emit status(QString::fromUtf8("Подгрузка рельефа: %1 запросов").arg(pending));
-    else if (offlineTiles)
-        emit status(tr("Рельеф из кэша: %1 тайлов. Вне покрытия — плоская карта.").arg(readyCount()));
-    else
-        emit status(tr("Рельеф загружен: %1 тайлов").arg(readyCount()));
+    const int ready = readyCount();
+    const QString source = offlineTiles ? tr("Предзагруженная карта") : tr("Через интернет");
+    QString message = tr("%1 · тайлов высот: %2").arg(source).arg(ready);
+    if (pendingCount() > 0)
+        message += tr(" · загрузка (%1)").arg(pendingCount());
+    if (ready == 0 && !heightError.isEmpty())
+        message += tr(" · %1").arg(heightError);
+    else if (ready == 0 && pendingCount() == 0)
+        message += tr(" · в этом районе нет высот");
+    if (message != lastStatus) {
+        lastStatus = message;
+        emit status(lastStatus);
+    }
 }
 
 void TerrainStreamer::startRequest(const TRequest &r)
@@ -419,30 +435,8 @@ void TerrainStreamer::startRequest(const TRequest &r)
     if(it == level.tiles.end())
         return;
     TTile &tile = *it;
-    int zoom = level.zoom, x = tile.x, y = tile.y;
-    QString path, url;
-    if(r.part < 0)
-    {
-        if(tile.state != 0)
-            return;
-        const QImage cached = localElevation(zoom, x, y);
-        if (!cached.isNull()) {
-            useElevation(tile, cached, zoom);
-            return;
-        }
-        useCachedParent(tile, zoom);
-        if (offlineTiles) {
-            tile.state = 3;
-            return;
-        }
-        path = tilePath(zoom, x, y);
-        url  = makeUrl(urlTemplate, zoom, x, y);
-    }else
-    {
-        // снимок в 2 раза подробнее: 4 тайла следующего уровня
-        zoom++;
-        x = 2 * x + (r.part & 1);
-        y = 2 * y + (r.part >> 1);
+    const int zoom = level.zoom, x = tile.x, y = tile.y;
+    if (r.part >= 0) {
         if (visualVarTiles.isConfigured()) {
             const auto serial = tile.serial;
             auto *worker = new QFutureWatcher<QImage>(this);
@@ -452,30 +446,60 @@ void TerrainStreamer::startRequest(const TRequest &r)
                 --inFlight;
                 auto &tiles = levels[r.level].tiles;
                 const auto it = tiles.find(r.key);
-                if (it != tiles.end() && it->serial == serial)
-                    imagePart(*it, r.part, image);
+                if (it != tiles.end() && it->serial == serial) {
+                    if (!image.isNull())
+                        imagePart(*it, r.part, image);
+                    else
+                        loadRaster(r, *it);
+                }
                 pump();
             });
             ++inFlight;
             const auto source = visualVarTiles;
-            worker->setFuture(QtConcurrent::run([source, zoom, x, y] { return source.load(zoom, x, y); }));
-            return;
+            worker->setFuture(QtConcurrent::run([source, zoom, x, y, r] {
+                return source.load(zoom + 1, 2 * x + (r.part & 1), 2 * y + (r.part >> 1));
+            }));
+        } else {
+            loadRaster(r, tile);
         }
-        path = imagePath(zoom, x, y);
-        url  = makeUrl(imageryUrl, zoom, x, y);
-        const QImage cached(path);
-        if (!cached.isNull()) {
-            imagePart(tile, r.part, cached);
-            return;
-        }
-        if (offlineTiles) {
-            imagePart(tile, r.part, {});
-            return;
-        }
+        return;
     }
+
+    if (tile.state != 0)
+        return;
+    const QImage cached = localElevation(zoom, x, y);
+    if (!cached.isNull()) {
+        useElevation(tile, cached, zoom);
+        return;
+    }
+    useCachedParent(tile, zoom);
+    if (offlineTiles) {
+        tile.state = 3;
+        return;
+    }
+    tile.state = 1;
+    requestTile(r, tile, makeUrl(urlTemplate, zoom, x, y), tilePath(zoom, x, y));
+}
+
+void TerrainStreamer::loadRaster(const TRequest &r, TTile &tile)
+{
+    const int zoom = levels[r.level].zoom + 1;
+    const int x = 2 * tile.x + (r.part & 1);
+    const int y = 2 * tile.y + (r.part >> 1);
+    const QString path = imagePath(zoom, x, y);
+    const QImage cached(path);
+    if (!cached.isNull() || offlineTiles) {
+        imagePart(tile, r.part, cached);
+        return;
+    }
+    requestTile(r, tile, makeUrl(imageryUrl, zoom, x, y), path);
+}
+
+void TerrainStreamer::requestTile(const TRequest &r, const TTile &tile, const QString &url, const QString &path)
+{
     QNetworkRequest request{QUrl(url)};
     request.setTransferTimeout(5000);
-    request.setAttribute(QNetworkRequest::FollowRedirectsAttribute, true);
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
     request.setRawHeader("User-Agent", "3DWorld terrain streamer");
     QNetworkReply *reply = manager->get(request);
     reply->setProperty("level", r.level);
@@ -483,8 +507,6 @@ void TerrainStreamer::startRequest(const TRequest &r)
     reply->setProperty("part", r.part);
     reply->setProperty("path", path);
     reply->setProperty("serial", tile.serial);
-    if(r.part < 0)
-        tile.state = 1;
     inFlight++;
 }
 
@@ -524,7 +546,9 @@ void TerrainStreamer::replyFinished(QNetworkReply *reply)
         if(image.isNull())
         {
             it->state = 3;
-            emit status(QString::fromUtf8("Ошибка загрузки тайла высот: %1").arg(reply->errorString()));
+            heightError = reply->error() == QNetworkReply::NoError
+                ? tr("сервер вернул неверный тайл высот")
+                : tr("ошибка загрузки высот: %1").arg(reply->errorString());
         }else
             useElevation(*it, image, levels[levelIndex].zoom);
     }else

@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <math.h>
 #include <algorithm>
+#include <iterator>
 
 #include <QOpenGLFunctions_4_0_Core>
 
@@ -11,6 +12,8 @@
 #include <QMessageBox>
 #include <QKeyEvent>
 #include <QApplication>
+#include <QPainter>
+#include <QFontMetrics>
 #include <QVector3D>
 #include <QDataStream>
 #include <QByteArray>
@@ -25,6 +28,126 @@
 
 using namespace qglviewer;
 
+static constexpr double defaultNearCoefficient = 0.0001;
+
+namespace {
+constexpr GLfloat propellerHubX = -1.88f;
+constexpr GLfloat propellerHubY = 2.035f;
+struct AircraftJoint {
+    const char *group;
+    GLfloat pivot[3];
+    GLfloat axis[3];
+    float AircraftControls::*control;
+    float angleFactor;
+    bool retractable = false;
+};
+
+const AircraftJoint npuJoints[] = {
+    {"propeller_blade", {propellerHubX, propellerHubY, 0}, {1, 0, 0}, &AircraftControls::rpm, 1},
+    {"flap_right",     {-.57f, 1.75f, 0}, {.07f, .21f,  6.2f}, &AircraftControls::flaps, 1},
+    {"flap_left",      {-.57f, 1.75f, 0}, {-.07f, -.21f, 6.2f}, &AircraftControls::flaps, 1},
+    {"aileron_right",  {-.57f, 1.75f, 0}, {.07f, .21f,  6.2f}, &AircraftControls::aileron, 1},
+    {"aileron_left",   {-.57f, 1.75f, 0}, {-.07f, -.21f, 6.2f}, &AircraftControls::aileron, -1},
+    {"elevator_right", {-4.72f, 1.80f, 0}, {0, .07f,  1.94f}, &AircraftControls::elevator, 1},
+    {"elevator_left",  {-4.72f, 1.80f, 0}, {0, -.07f, 1.94f}, &AircraftControls::elevator, 1},
+    {"rudder_movable", {-4.81f, 0, 0}, {0, 1, 0}, &AircraftControls::rudder, 1},
+    {"gear_right",     {-.36f, -.45f, .66f}, {1, 0, 0}, &AircraftControls::gear, 90, true},
+    {"gear_left",      {-.36f, -.45f, -.66f}, {1, 0, 0}, &AircraftControls::gear, -90, true},
+    {"gear_nose",      {2.08f, -.49f, 0}, {0, 0, 1}, &AircraftControls::gear, -96, true},
+};
+
+bool belongsToJoint(const QString &mesh, const AircraftJoint &joint)
+{
+    const auto prefix = QLatin1String(joint.group);
+    return mesh == prefix || mesh.startsWith(prefix + QLatin1Char('_'));
+}
+
+glm::vec3 navigationColor(const std::string &material)
+{
+    if (material == "nav_red")   return glm::vec3(1.0f, 0.055f, 0.026f);
+    if (material == "nav_green") return glm::vec3(0.04f, 1.0f, 0.34f);
+    if (material == "nav_white") return glm::vec3(0.88f, 0.95f, 1.0f);
+    return glm::vec3(0.0f);
+}
+
+void drawModelMesh(const objl::Mesh &mesh, float alpha, bool emissive)
+{
+    const objl::Material &mat = mesh.MeshMaterial;
+    const GLfloat kd[] = {mat.Kd.x, mat.Kd.y, mat.Kd.z, alpha};
+    const GLfloat ks[] = {mat.Ks.x, mat.Ks.y, mat.Ks.z, 1.0f};
+    const float shininess = mat.Ns > 0.0f ? qMin(mat.Ns, 128.0f) : 32.0f;
+    const glm::vec3 glow = emissive ? navigationColor(mat.name) * 0.56f : glm::vec3(0.0f);
+    const GLfloat emission[] = {glow.r, glow.g, glow.b, 1.0f};
+    glMaterialfv(GL_FRONT_AND_BACK, GL_AMBIENT_AND_DIFFUSE, kd);
+    glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR, ks);
+    glMaterialfv(GL_FRONT_AND_BACK, GL_EMISSION, emission);
+    glMaterialf(GL_FRONT_AND_BACK, GL_SHININESS, shininess);
+
+    glBegin(GL_TRIANGLES);
+    for (const auto index : mesh.Indices) {
+        const objl::Vertex &v = mesh.Vertices[index];
+        glNormal3f(v.Normal.x, v.Normal.y, v.Normal.z);
+        glVertex3f(v.Position.x, v.Position.y, v.Position.z);
+    }
+    glEnd();
+}
+
+void drawPropellerBlur(float daylight)
+{
+    constexpr GLfloat radii[] = {.10f, .24f, .45f, .78f, 1.02f, 1.11f, 1.14f};
+    constexpr GLfloat opacity[] = {0.0f, .14f, .18f, .12f, .11f, .08f, 0.0f};
+    constexpr int slices = 48;
+    const float light = 0.32f + 0.68f * daylight;
+    glPushAttrib(GL_ENABLE_BIT | GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_CURRENT_BIT);
+    glDisable(GL_LIGHTING);
+    glDisable(GL_CULL_FACE);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glDepthMask(GL_FALSE);
+    for (size_t ring = 0; ring + 1 < std::size(radii); ++ring) {
+        glBegin(GL_TRIANGLE_STRIP);
+        for (int n = 0; n <= slices; ++n) {
+            const double azimuth = 2.0 * M_PI * n / slices;
+            const GLfloat y = GLfloat(std::cos(azimuth));
+            const GLfloat z = GLfloat(std::sin(azimuth));
+            for (size_t j = ring; j <= ring + 1; ++j) {
+                const GLfloat radius = radii[j];
+                glColor4f(.59f * light, .68f * light, .74f * light, opacity[j]);
+                glVertex3f(propellerHubX + 0.09f * radius, propellerHubY + radius * y, radius * z);
+            }
+        }
+        glEnd();
+    }
+    glPopAttrib();
+}
+
+void drawNavigationLights(float daylight)
+{
+    struct Lamp {const char *material; float x, y, z;};
+    static const Lamp lamps[] = {
+        {"nav_red", -.02f, 1.98f, -6.328f},
+        {"nav_green", -.02f, 1.98f, 6.328f},
+        {"nav_white", -5.342f, .45f, 0.0f}
+    };
+    glPushAttrib(GL_ENABLE_BIT | GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_POINT_BIT);
+    glDisable(GL_LIGHTING);
+    glEnable(GL_POINT_SMOOTH);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+    glDepthMask(GL_FALSE);
+    glPointSize(3.0f + 5.0f * (1.0f - daylight));
+    glBegin(GL_POINTS);
+    for (const Lamp &lamp : lamps) {
+        const glm::vec3 color = navigationColor(lamp.material);
+        glColor4f(color.r, color.g, color.b, 0.49f - 0.22f * daylight);
+        glVertex3f(lamp.x, lamp.y, lamp.z);
+    }
+    glEnd();
+    glPopAttrib();
+}
+}
+
+
 static Vec terrainCoordinates(const Vec &position, double rotation, double offsetX, double offsetZ)
 {
     const double angle = -rotation * M_PI / 180.0;
@@ -32,6 +155,25 @@ static Vec terrainCoordinates(const Vec &position, double rotation, double offse
                position.y,
                -position.x * sin(angle) + position.z * cos(angle) - offsetZ);
 }
+struct TerrainGridPlacement {
+    double x = 0.0;
+    double z = 0.0;
+    double eastScale = 1.0;
+};
+
+static TerrainGridPlacement placeTerrainGrid(const TASCII_MAP &map, const TerrainStreamer &streamer)
+{
+    constexpr double earthRadius = 6371000.0;
+    const double lat = map.yllcorner + (map.nrows - 1) * map.cellsize / 2.0;
+    const double lon = map.xllcorner + (map.ncols - 1) * map.cellsize / 2.0;
+    const double cosOrigin = cos(gradToRadian(streamer.originLat()));
+    return {
+        earthRadius * gradToRadian(lat - streamer.originLat()),
+        earthRadius * cosOrigin * gradToRadian(remainder(lon - streamer.originLon(), 360.0)),
+        cosOrigin / cos(gradToRadian(qBound(-89.0, lat, 89.0)))
+    };
+}
+
 #define SIZE_GRID 100
 #define MAX_Y 20000.0
 //#define PERIOD_ANIMATION 50
@@ -148,6 +290,48 @@ view3DArea::view3DArea():QGLViewer()
     connect(setting,SIGNAL(fog(bool)),          this,SLOT(setFog(bool)));
     connect(setting,SIGNAL(grid(bool)),         this,SLOT(setGrid(bool)));
     connect(setting,SIGNAL(sky(bool)),          this,SLOT(setSky(bool)));
+    connect(setting, &FormSettings::astronomicalSky, this, [this](bool enabled, const QDateTime &time) {
+        astronomicalSky = enabled;
+        fixedSkyTime = time;
+    });
+    connect(setting, &FormSettings::groundTrack, this, [this](bool enabled) {
+        groundTrack = enabled;
+    });
+    connect(setting, &FormSettings::flightDisplayRequested, this, &view3DArea::toggleFlightDisplay);
+    connect(setting, &FormSettings::buildingFileSelected, this, [this](const QString &path) {
+        loadBuildings(path);
+    });
+    connect(setting, &FormSettings::vectorMapLoading, this, [this](bool enabled) {
+        loadVectorMap = enabled;
+        if (!buildingFile.isEmpty())
+            loadBuildings(buildingFile);
+    });
+    connect(setting, &FormSettings::buildingsVisible, this, [this](bool visible) {
+        showBuildings = visible;
+    });
+    connect(setting, &FormSettings::aircraftPreviewChanged, this, [this](bool manual, const AircraftControls &controls) {
+        manualAircraft = manual;
+        previewControls = controls;
+    });
+    connect(setting, &FormSettings::navigationLights, this, [this](bool enabled) {
+        if (navigationLights == enabled)
+            return;
+        navigationLights = enabled;
+        if (T3DObject *model = findObjByCode(NpuTelemetry::aircraftModelCode)) {
+            if (model->displayList != 0) {
+                makeCurrent();
+                glDeleteLists(model->displayList, 1);
+                glDeleteLists(model->transparentList, 1);
+                for (GLuint list : model->animatedLists)
+                    glDeleteLists(list, 1);
+                model->displayList = 0;
+                model->transparentList = 0;
+                model->animatedLists.clear();
+                doneCurrent();
+            }
+        }
+        update();
+    });
 
     connect(setting,SIGNAL(info(bool)),         this,SLOT(setInfo(bool)));
     connect(setting,SIGNAL(ils(bool)),          this,SLOT(setILS(bool)));
@@ -155,8 +339,40 @@ view3DArea::view3DArea():QGLViewer()
     connect(setting,SIGNAL(loadLand()),         terrain,SLOT(openFileWithTerrain()));
     connect(setting,SIGNAL(loadTerrainOnline(double,double,double)),
             terrain,SLOT(loadFromInternet(double,double,double)));
-    connect(terrain,SIGNAL(status(QString)),    setting,SLOT(setTerrainStatus(QString)));
-    connect(streamer,SIGNAL(status(QString)),   setting,SLOT(setTerrainStatus(QString)));
+    connect(terrain, &View3DTerrain::status, this, [this](const QString &message) {
+        if (!terrainStreaming)
+            setting->setTerrainStatus(message);
+    });
+    connect(streamer, &TerrainStreamer::status, this, [this](const QString &message) {
+        if (terrainStreaming)
+            setting->setTerrainStatus(message);
+    });
+    connect(terrain, &View3DTerrain::localMapSelected, this, [this] {
+        setLocalTileSettings(visualVarSettingsFile, true, elevationDirectory);
+        setTerrainStreaming(false, streamer->originLat(), streamer->originLon());
+        setting->setTerrainStreamingChecked(false, streamer->originLat(), streamer->originLon());
+        localTerrainMapSelected = true;
+    });
+    connect(setting, &FormSettings::terrainSourceChanged, this, [this](bool offline, double lat, double lon) {
+        setLocalTileSettings(visualVarSettingsFile, offline, elevationDirectory);
+        if (npuTelemetry.hasPosition()) {
+            lat = streamer->originLat();
+            lon = streamer->originLon();
+        }
+        startTerrainStreaming(lat, lon);
+    });
+    connect(setting, &FormSettings::visualVarSettingsChanged, this, [this](const QString &path) {
+        if (!VisualVarTiles(path).isConfigured()) {
+            setting->setTerrainStatus(tr("Проверьте каталог карт и тип карты в visualvar.json"));
+            return;
+        }
+        setLocalTileSettings(path, offlineTerrain, elevationDirectory);
+        startTerrainStreaming(streamer->originLat(), streamer->originLon());
+    });
+    connect(setting, &FormSettings::elevationDirectoryChanged, this, [this](const QString &path) {
+        setLocalTileSettings(visualVarSettingsFile, offlineTerrain, path);
+        startTerrainStreaming(streamer->originLat(), streamer->originLon());
+    });
     connect(setting,SIGNAL(smoothing(bool)),    this,SLOT(setSmoothing(bool)));
     connect(setting,SIGNAL(imagery(bool)),      this,SLOT(setImagery(bool)));
     connect(setting,SIGNAL(staleTimeout(int)),  this,SLOT(setStaleTimeout(int)));
@@ -175,6 +391,26 @@ view3DArea::view3DArea():QGLViewer()
     connect(setting,SIGNAL(rotateMap(double)),  this,SLOT(setRotateMap(double)));
     connect(&net,SIGNAL(resetTrajectory()),this,SLOT(slotReset()));
 }
+bool view3DArea::loadBuildings(const QString &path)
+{
+    buildingFile = path;
+    if (!loadVectorMap) {
+        setting->setBuildingStatus(tr("Выбран %1 · загрузка выключена").arg(QFileInfo(path).fileName()));
+        return true;
+    }
+
+    QString error;
+    if (loadedBuildingFile == path || buildings.load(path, error)) {
+        loadedBuildingFile = path;
+        setting->setBuildingStatus(tr("%1 · зданий %2").arg(QFileInfo(path).fileName()).arg(buildings.footprints().size()));
+        update();
+        return true;
+    }
+    setting->setBuildingStatus(error);
+    qWarning("3DWorld: %s", qPrintable(error));
+    return false;
+}
+
 bool view3DArea::startNpuTelemetry()
 {
     if (!npuTelemetry.start()) {
@@ -182,13 +418,18 @@ bool view3DArea::startNpuTelemetry()
         setting->setNetStatus(tr("Не удалось открыть приём НПУ на UDP 7031"));
         return false;
     }
-    vecCameraInTargetSystem = glm::vec3(-49.0f, 23.0f, 26.0f);
+    vecCameraInTargetSystem = glm::vec3(-23.0f, 8.0f, 20.0f);
     return true;
 }
 
-void view3DArea::setLocalTileSettings(const QString &settingsFile, bool offline, const QString &elevationDirectory)
+void view3DArea::setLocalTileSettings(const QString &settingsFile, bool offline, const QString &directory)
 {
-    streamer->setLocalTiles(VisualVarTiles(settingsFile), offline, elevationDirectory);
+    visualVarSettingsFile = settingsFile;
+    elevationDirectory = directory;
+    offlineTerrain = offline;
+    streamer->setLocalTiles(VisualVarTiles(visualVarSettingsFile), offlineTerrain, elevationDirectory);
+    setting->setTerrainSource(offlineTerrain, visualVarSettingsFile, elevationDirectory);
+    setting->setTerrainStatus({});
 }
 
 void view3DArea::receiveNpuPosition(qint64 nowMs)
@@ -201,7 +442,11 @@ void view3DArea::receiveNpuPosition(qint64 nowMs)
         net.updateObject(aircraft, nowMs);
         globalTime = aircraft.time;
         if (firstPosition) {
-            startTerrainStreaming(radianToGrad(aircraft.fi0_geo), radianToGrad(aircraft.lam0_geo));
+            const double lat = radianToGrad(aircraft.fi0_geo);
+            const double lon = radianToGrad(aircraft.lam0_geo);
+            streamer->setOrigin(lat, lon);
+            if (!localTerrainMapSelected)
+                startTerrainStreaming(lat, lon);
             cameraObjId = aircraft.id;
         }
     } else if (npuTelemetry.hasPosition() && !npuTelemetry.isCurrent(nowMs)) {
@@ -215,7 +460,7 @@ void view3DArea::slotReset()
     for(auto it = trs.begin(); it != trs.end(); ++it)
         it->clear();
 }
-void view3DArea::appendTrajectoryPoint(int id,float x,float y,float z,int r,int g,int b)
+void view3DArea::appendTrajectoryPoint(int id, float x, float y, float z)
 {
     // общий бюджет точек на все объекты: чем больше объектов,
     // тем короче хвост у каждого (память и время отрисовки не растут)
@@ -223,16 +468,22 @@ void view3DArea::appendTrajectoryPoint(int id,float x,float y,float z,int r,int 
     const int maxPoints = qBound(MIN_TRAJECTORY_POINTS,
                                  TRAJECTORY_POINTS_BUDGET / objects,
                                  MAX_TRAJECTORY_POINTS);
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z))
+        return;
     TTrajectory &tr = trs[id];
+    if (tr.size() > 0) {
+        const float *last = tr.xyz.constData() + tr.xyz.size() - 3;
+        const glm::vec3 movement(x - last[0], y - last[1], z - last[2]);
+        if (glm::dot(movement, movement) < 0.04f)
+            return;
+    }
     if(tr.size() >= maxPoints)
     {
         // удаляем сразу 10% старых точек, чтобы не сдвигать массив на каждой точке
         const int n = tr.size() - maxPoints + qMax(1, maxPoints / 10);
         tr.xyz.remove(0, n * 3);
-        tr.rgb.remove(0, n * 3);
     }
     tr.xyz << x << y << z;
-    tr.rgb << (unsigned char)r << (unsigned char)g << (unsigned char)b;
 }
 void view3DArea::setGrid(bool value)
 {
@@ -303,8 +554,19 @@ void view3DArea::startPlayback(const QString &fileName)
 void view3DArea::setTerrainStreaming(bool value, double lat, double lon)
 {
     terrainStreaming = value;
-    if(value)
-        streamer->setOrigin(lat, lon);
+    if (value) {
+        localTerrainMapSelected = false;
+        if (npuTelemetry.hasPosition()) {
+            lat = streamer->originLat();
+            lon = streamer->originLon();
+        }
+        if (qAbs(lat - streamer->originLat()) < 1e-9 && qAbs(lon - streamer->originLon()) < 1e-9)
+            streamer->clear();
+        else
+            streamer->setOrigin(lat, lon);
+    } else {
+        streamer->clear();
+    }
 }
 void view3DArea::openTXTFile()
 {
@@ -385,9 +647,6 @@ void view3DArea::parserTXTFile()
         //! время, сек
         row.time=   tempList[2].toFloat();
         //! цвет
-        row.r=      80;
-        row.g=      223;
-        row.b=      72;
         //! считывание координат, м
         row.x_g=    tempList[3].toFloat();
         row.y_g=    tempList[4].toFloat();
@@ -459,6 +718,9 @@ void view3DArea::readAllModels()
         {101, "libs/f15.obj",  19.4f},  // F-15
         {102, "libs/f15.obj",  19.4f},  // цель (F-15)
         {106, "libs/il76.obj",  0.0f},  // Ил-76
+        {107, "libs/ship.obj", 0.0f},
+        {108, "libs/car.obj", 0.0f},
+        {109, "libs/truck.obj", 0.0f},
     };
 
     list3DObj.clear();
@@ -507,7 +769,7 @@ void view3DArea::init()
 #ifdef USE_3DMODEL
 
     setAxisIsDrawn(false);
-    setFPSIsDisplayed(true);
+    setFPSIsDisplayed(false);
     //setFullScreen(true);
 #endif
     // период анимации (раньше не устанавливался - работал период QGLViewer 40 мс)
@@ -523,7 +785,7 @@ void view3DArea::init()
     //setAnimationPeriod(PERIOD_ANIMATION);
     startAnimation();
     camera()->setFieldOfView(gradToRadian(45));
-    camera()->setZNearCoefficient(0.0001);
+    camera()->setZNearCoefficient(defaultNearCoefficient);
     // начальное положение камеры: обзор сцены сверху-сбоку
     camera()->setPosition(Vec(-radiusScene*0.6, radiusScene*0.4, radiusScene*0.6));
     camera()->setUpVector(Vec(0.0, 1.0, 0.0));
@@ -589,6 +851,19 @@ void view3DArea::draw()
         setSceneRadius(radiusScene);
         d = radiusScene;
     }
+    double nearCoefficient = defaultNearCoefficient;
+    if (cameraToThisObj && cameraToThisObj->id == NpuTelemetry::aircraftId && !cameraUp) {
+        // Радиус сцены задаёт горизонт, а ближняя плоскость должна оставаться перед самолётом.
+        const double distance = glm::length(vecCameraInTargetSystem);
+        nearCoefficient = qMin(nearCoefficient, qMax(1.0, distance * 0.25) /
+                                              (camera()->zClippingCoefficient() * d));
+    }
+    camera()->setZNearCoefficient(nearCoefficient);
+    if (!displaysInStereo()) {
+        camera()->loadProjectionMatrix();
+        glMatrixMode(GL_MODELVIEW);
+    }
+    updateObservation();
     ////////////////////////////////////////////////
     GLfloat fogColor[4];//= {0.1f, 0.1f, 0.5f, 1.0f}; // Цвет тумана
 
@@ -647,77 +922,7 @@ void view3DArea::draw()
     // отрисовка ИЛС
     if(ils == true)
         drawILS();
-    //////////////////////////
-    glDisable(GL_LIGHTING);
-    //glEnable(GL_BLEND);
-    // Полная яркость, 50% альфа (НОВОЕ)
-    glColor4f(1.0f,1.0f,1.0f,0.7f);
-    // Функция смешивания для непрозрачности
-    glBlendFunc(GL_SRC_ALPHA,GL_ONE);
-
-    drawStateLine();
-    if(info == true)
-    {
-        drawText(10,60,"[+] zoom UP");
-        drawText(10,80,"[-] zoom DOWN");
-        drawText(10,100,"Current Scale="+QString::number(d)+" meters");
-        drawText(10,150,"Psi="+QString::number(curPsi));
-        drawText(100,150,"Gamma="+QString::number(curGamma));
-        drawText(190,150,"Teta="+QString::number(curTeta));
-
-        drawText(10,170,"W.x="+QString::number(curWx));
-        drawText(100,170,"W.y="+QString::number(curWy));
-        drawText(190,170,"W.z="+QString::number(curWz));
-
-        drawText(10,190,"Vx_c="+QString::number(curVx_c));
-        drawText(100,190,"Vy_c="+QString::number(curVy_c));
-        drawText(190,190,"Vz_c="+QString::number(curVz_c));
-
-        drawText(10,210,"Vx_g="+QString::number(curVx_g));
-        drawText(100,210,"Vy_g="+QString::number(curVy_g));
-        drawText(190,210,"Vz_g="+QString::number(curVz_g));
-
-        drawText(10,230,"x="+QString::number(curX));
-        drawText(100,230,"y="+QString::number(curY));
-        drawText(190,230,"z="+QString::number(curZ));
-
-        drawText(10,250,"V="+QString::number(curV));
-        drawText(10,270,"alfa="+QString::number(curAlfa));
-
-        drawText(10,290, "nxa="+QString::number(curNxa));
-        drawText(100,290,"nya="+QString::number(curNya));
-        drawText(180,290,"nza="+QString::number(curNza));
-
-        drawText(10,310,"fi="+QString::number(curFi));
-        drawText(180,310,"unt="+QString::number(curUnt));
-
-        drawText(10,120,"HorFilter="+QString::number(horFilter->curValue()));
-        drawText(10,140,"VerFilter="+QString::number(verFilter->curValue()));
-
-        QString nameMan="Unknown";
-
-
-        switch(curIdMan)
-        {
-            case 1000:{nameMan="Homing";break;}
-            case 1   :{nameMan="left_turn";break;}
-            case 2   :{nameMan="right_turn";break;}
-            case 5   :{nameMan="halfcross";break;}
-            case 7   :{nameMan="gorka";break;}
-            case 9   :{nameMan="prividenie";break;}
-            case 10  :{nameMan="dive";break;}
-            case 12  :{nameMan="battle_allign";break;}
-            case 14  :{nameMan="none";break;}
-
-        };
-        drawText(10,350,"man="+nameMan);
-
-        drawText(10,390,"Vy_c="+QString::number(curVy_c));
-
-        drawText(90,270,"beta="+QString::number(curBeta));
-    }
-    //drawLight(GL_LIGHT0);
-
+    drawStateLine(d);
 }
 void view3DArea::drawGrid(double d)
 {
@@ -782,84 +987,207 @@ void view3DArea::drawGrid(double d)
     glPointSize(4.0);
     glPopMatrix();
 }
+double view3DArea::groundSurface(double x, double z, bool *hasElevation) const
+{
+    if (hasElevation)
+        *hasElevation = false;
+    if (!terra)
+        return 0.0;
+
+    const Vec point = terrainCoordinates(Vec(x, 0.0, z), rotMap, offsetMapX, offsetMapZ);
+    double height;
+    if (terrainStreaming) {
+        const bool found = streamer->groundHeight(point.x, point.z, height, hasElevation == nullptr);
+        if (hasElevation)
+            *hasElevation = found;
+        return found ? height : outerGroundHeight;
+    }
+
+    if (!terrain->loadCompleate)
+        return 0.0;
+    const TASCII_MAP &map = *terrain->mapH;
+    const TerrainGridPlacement grid = localTerrainMapSelected && npuTelemetry.hasPosition()
+        ? placeTerrainGrid(map, *streamer) : TerrainGridPlacement{};
+    const QVector3D &nw = map.dataVectors.first().first();
+    const QVector3D &se = map.dataVectors.last().last();
+    if (se.z() <= nw.z() || nw.x() <= se.x())
+        return outerGroundHeight;
+    const double col = ((point.z - grid.z) / grid.eastScale - nw.z()) / (se.z() - nw.z()) * (map.ncols - 1);
+    const double row = (nw.x() - (point.x - grid.x)) / (nw.x() - se.x()) * (map.nrows - 1);
+    if (row < 0.0 || col < 0.0 || row > map.nrows - 1 || col > map.ncols - 1)
+        return outerGroundHeight;
+    const int i = qMin(int(row), int(map.nrows - 2)), j = qMin(int(col), int(map.ncols - 2));
+    const double u = col - j, v = row - i;
+    const double a = map.data[i][j], b = map.data[i][j + 1];
+    const double c = map.data[i + 1][j], d = map.data[i + 1][j + 1];
+    if (hasElevation)
+        *hasElevation = true;
+    return u + v <= 1.0 ? a + u * (b - a) + v * (c - a)
+                         : d + (1.0 - u) * (c - d) + (1.0 - v) * (b - d);
+}
+
 void view3DArea::drawTrajectory()
 {
-
-
-
-
-
-    glPointSize(3.0);
-    if(dataFromTXTFile==true)
-    {
-        //! отрисовка точек
-        glBegin(GL_POINTS);
-        //! если прочитали файл
-        for(long i=0;i<rows.size();i++)
-        {
-            glColor3ub(rows[i].r,rows[i].g,rows[i].b);
-            glVertex3f(rows[i].x_g,rows[i].y_g,rows[i].z_g);
+    constexpr GLubyte red = 76, green = 200, blue = 241;
+    const auto trailAlpha = [](int index, int size) {
+        const float fraction = float(index) / qMax(1, size - 1);
+        return GLubyte(45 + 175 * sqrtf(fraction));
+    };
+    glPushAttrib(GL_ENABLE_BIT | GL_LINE_BIT | GL_COLOR_BUFFER_BIT);
+    glDisable(GL_LIGHTING);
+    glDisable(GL_TEXTURE_2D);
+    glEnable(GL_LINE_SMOOTH);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glLineWidth(1.35f);
+    int count = 0;
+    if (dataFromTXTFile) {
+        count = rows.size();
+        glBegin(GL_LINE_STRIP);
+        for (int i = 0; i < count; ++i) {
+            const TDataRow &row = rows[i];
+            glColor4ub(red, green, blue, trailAlpha(i, count));
+            glVertex3f(row.x_g, row.y_g, row.z_g);
         }
         glEnd();
-        if(vertLine==true)
-        {
-            //! отрисовка вертикальных линий
-            glBegin(GL_LINES);
-            for(long i=0;i<rows.size();i=i+5)
-            {
-                glVertex3f(rows[i].x_g,0.0,rows[i].z_g);
-                glVertex3f(rows[i].x_g,rows[i].y_g,rows[i].z_g);
-            }
-            glEnd();
-        }
-    }else
-    {
-        // отрисовка массивами вершин - быстро даже для сотен объектов
+    } else {
+        QVector<GLubyte> colors;
         glEnableClientState(GL_VERTEX_ARRAY);
         glEnableClientState(GL_COLOR_ARRAY);
-        for(const TTrajectory &tr : trs)
-        {
-            if(tr.size() == 0)
+        for (const TTrajectory &tr : trs) {
+            const int size = tr.size();
+            if (size < 2)
                 continue;
-            glVertexPointer(3, GL_FLOAT, 0, tr.xyz.constData());
-            glColorPointer(3, GL_UNSIGNED_BYTE, 0, tr.rgb.constData());
-            glDrawArrays(GL_POINTS, 0, tr.size());
-            // проекция траектории на землю (без рельефа)
-            if(terra == false)
-            {
-                glPushMatrix();
-                glScalef(1.0f, 0.0f, 1.0f);
-                glDrawArrays(GL_POINTS, 0, tr.size());
-                glPopMatrix();
+            colors.resize(size * 4);
+            GLubyte *color = colors.data();
+            for (int i = 0; i < size; ++i) {
+                *color++ = red;
+                *color++ = green;
+                *color++ = blue;
+                *color++ = trailAlpha(i, size);
             }
+            glVertexPointer(3, GL_FLOAT, 0, tr.xyz.constData());
+            glColorPointer(4, GL_UNSIGNED_BYTE, 0, colors.constData());
+            glDrawArrays(GL_LINE_STRIP, 0, size);
+            count += size;
         }
         glDisableClientState(GL_COLOR_ARRAY);
         glDisableClientState(GL_VERTEX_ARRAY);
-        if(vertLine==true)
-        {
-            //! отрисовка вертикальных линий
-            glBegin(GL_LINES);
-            for(const TTrajectory &tr : trs)
-            {
-                for(int j = 0; j < tr.size(); j += 5)
-                {
-                    const float *p = tr.xyz.constData() + j * 3;
-                    glVertex3f(p[0], 0.0f, p[2]);
-                    glVertex3f(p[0], p[1], p[2]);
+    }
+    glPopAttrib();
+
+    if ((groundTrack || vertLine) && count > 0) {
+        // Ограничиваем число проб поверхности при длинных записях и множестве бортов.
+        const int stride = qMax(1, (count + 5999) / 6000);
+        const double spacing = qMax(8.0, width() * 0.01);
+        QHash<quint64, QVector<Vec>> guideLocations;
+        QVector<Vec> guides;
+        auto cellKey = [](int x, int y) {
+            return (quint64(quint32(x)) << 32) | quint32(y);
+        };
+        auto addGuide = [&](const Vec &point, double ground) {
+            if (point.y <= ground + 2.0)
+                return;
+            const Vec screen = camera()->projectedCoordinatesOf(point);
+            if (!std::isfinite(screen.x) || !std::isfinite(screen.y) || !std::isfinite(screen.z) ||
+                screen.z < 0.0 || screen.z > 1.0 || screen.x < -spacing || screen.x > width() + spacing ||
+                screen.y < -spacing || screen.y > height() + spacing)
+                return;
+            const int cx = int(floor(screen.x / spacing)), cy = int(floor(screen.y / spacing));
+            const Vec foot = camera()->projectedCoordinatesOf(Vec(point.x, ground, point.z));
+            if (!std::isfinite(foot.x) || !std::isfinite(foot.y))
+                return;
+            // Соседние проходы практически по той же линии не удваивают отвесы на экране.
+            for (int y = cy - 1; y <= cy + 1; ++y)
+                for (int x = cx - 1; x <= cx + 1; ++x)
+                    for (const Vec &previous : guideLocations.value(cellKey(x, y)))
+                        if (hypot(previous.x - screen.x, previous.y - screen.y) < spacing &&
+                            fabs(previous.z - foot.y) < spacing)
+                            return;
+
+            guideLocations[cellKey(cx, cy)].append(Vec(screen.x, screen.y, foot.y));
+            guides << Vec(point.x, ground + 1.5, point.z) << point;
+        };
+        auto project = [&](int size, auto pointAt) {
+            if (size == 0)
+                return;
+            if (groundTrack) {
+                glBegin(GL_LINE_STRIP);
+                Vec previous = pointAt(0);
+                for (int i = 0;; i = qMin(i + stride, size - 1)) {
+                    const Vec point = pointAt(i);
+                    const int pieces = int(qBound(1.0, ceil(hypot(point.x - previous.x, point.z - previous.z) / 90.0), 8.0));
+                    for (int j = 1; j <= pieces; ++j) {
+                        const Vec sample = previous + (point - previous) * (double(j) / pieces);
+                        glVertex3d(sample.x, groundSurface(sample.x, sample.z) + 1.5, sample.z);
+                    }
+                    previous = point;
+                    if (i == size - 1)
+                        break;
+                }
+                glEnd();
+            }
+            if (vertLine) {
+                for (int i = 0; i < size; i += 5 * stride) {
+                    const Vec point = pointAt(i);
+                    addGuide(point, groundSurface(point.x, point.z));
                 }
             }
-            glEnd();
+        };
+
+        glPushAttrib(GL_ENABLE_BIT | GL_LINE_BIT | GL_COLOR_BUFFER_BIT);
+        glDisable(GL_LIGHTING);
+        glDisable(GL_TEXTURE_2D);
+        glLineWidth(2.0f);
+        glColor3f(1.0f, 0.76f, 0.19f);
+        if (dataFromTXTFile) {
+            project(rows.size(), [&](int i) {
+                return Vec(rows[i].x_g, rows[i].y_g, rows[i].z_g);
+            });
+        } else {
+            for (const TTrajectory &tr : trs) {
+                project(tr.size(), [&](int i) {
+                    const float *p = tr.xyz.constData() + i * 3;
+                    return Vec(p[0], p[1], p[2]);
+                });
+            }
         }
+        glLineWidth(1.0f);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glColor4f(0.52f, 0.86f, 0.56f, 0.68f);
+        glBegin(GL_LINES);
+        for (const Vec &point : guides)
+            glVertex3d(point.x, point.y, point.z);
+        glEnd();
+        glPopAttrib();
     }
-    glColor3f(1.0f,1.0f,1.0f);
+    glColor3f(1.0f, 1.0f, 1.0f);
 }
 
 void view3DArea::animate()
 {
     // время сцены идет по реальным часам: не зависит от частоты кадров
     // и не отстает, если кадр отрисовывался дольше периода анимации
-    double frameSec = frameClock.restart() * 0.001;
-    frameSec = qBound(0.0, frameSec, 0.25);
+    const double elapsedSec = frameClock.restart() * 0.001;
+    const double frameSec = qBound(0.0, elapsedSec, 0.25);
+    const AircraftControls &target = manualAircraft ? previewControls : npuTelemetry.controls();
+    const qint64 now = sceneClock.elapsed();
+    const bool liveRpm = !net.isPlaying() && !dataFromTXTFile && npuTelemetry.isCurrent(now) && npuTelemetry.hasPropellerRpm(now);
+    aircraftControls.rpm = manualAircraft || liveRpm ? target.rpm : 0.0f;
+    const double propellerTravel = 6.0 * aircraftControls.rpm * elapsedSec;
+    propellerPhase = std::fmod(propellerPhase + propellerTravel, 360.0);
+    // При большом угловом шаге три лопасти дают стробоскопический эффект.
+    propellerBlurred = aircraftControls.rpm >= 360.0f || propellerTravel >= 48.0;
+    auto advance = [frameSec](float &value, float desired, float speed) {
+        const float maxStep = float(frameSec) * speed;
+        value += qBound(-maxStep, desired - value, maxStep);
+    };
+    advance(aircraftControls.gear, target.gear, 0.65f);
+    advance(aircraftControls.flaps, target.flaps, 35.0f);
+    advance(aircraftControls.aileron, target.aileron, 110.0f);
+    advance(aircraftControls.elevator, target.elevator, 110.0f);
+    advance(aircraftControls.rudder, target.rudder, 100.0f);
     //! счетчик времени, сек
     globalTime=globalTime+frameSec*multTime;
     // продвижение воспроизведения записи (множитель времени - скорость)
@@ -940,13 +1268,7 @@ void view3DArea::animate()
                                          rows[index-1].time);
 
         //! заполнение траектории
-        appendTrajectoryPoint(0,
-                              solid->cg_x,
-                              solid->cg_y,
-                              solid->cg_z,
-                              rows[index].r,
-                              rows[index].g,
-                              rows[index].b);
+        appendTrajectoryPoint(0, solid->cg_x, solid->cg_y, solid->cg_z);
     }else
     {
         // точки траекторий сетевых объектов - раз в TRAJECTORY_PERIOD секунд
@@ -957,8 +1279,7 @@ void view3DArea::animate()
             QVector<TSendVehicleVisSimple> *list = net.getVehicleObj();
             for(const auto &i:*list)
             {
-                //! координаты объектов и цвет траектории
-                appendTrajectoryPoint(i.id,i.cg_x,i.cg_y,i.cg_z,80,223,72);
+                appendTrajectoryPoint(i.id, i.cg_x, i.cg_y, i.cg_z);
             }
         }
     }
@@ -968,7 +1289,7 @@ void view3DArea::animate()
     refreshCameraObject();
     //! установить камеру на объект
     cameraToObject();
-
+    updateFlightDisplay();
 
     // отправка органов управления
     if(horFilter->delta()>10e-3 || verFilter->delta()>10e-3)
@@ -1168,6 +1489,7 @@ void view3DArea::drawSolidObjects()
 
 void view3DArea::compileObject(T3DObject *obj)
 {
+    const bool aircraft = obj->code == NpuTelemetry::aircraftModelCode;
     // если модель содержит несколько уровней детализации (части с именами
     // lod0, lod1, ...), рисуем только самый детальный - иначе они
     // накладываются друг на друга
@@ -1198,38 +1520,31 @@ void view3DArea::compileObject(T3DObject *obj)
             if(minLod >= 0 && name.startsWith("lod") && name.mid(3, 1).toInt() != minLod)
                 continue;
 
+            if (aircraft && std::any_of(std::begin(npuJoints), std::end(npuJoints),
+                                        [&](const AircraftJoint &joint) {return belongsToJoint(name, joint);}))
+                continue;
             const objl::Material &mat = curMesh.MeshMaterial;
             // d = 0 - значение по умолчанию, если прозрачность не задана в файле
             const float alpha = (mat.d > 0.0f && mat.d < 1.0f) ? mat.d : 1.0f;
             if((alpha < 1.0f) != (pass == 1))
                 continue;
 
-            // glMaterialfv ожидает 4 компоненты цвета (RGBA);
-            // фоновый цвет берем из Kd: экспорт Blender задает Ka = 1,
-            // из-за чего модель выглядит белой
-            const GLfloat ka[] = {mat.Kd.x, mat.Kd.y, mat.Kd.z, alpha};
-            const GLfloat kd[] = {mat.Kd.x, mat.Kd.y, mat.Kd.z, alpha};
-            const GLfloat ks[] = {mat.Ks.x, mat.Ks.y, mat.Ks.z, 1.0f};
-            // показатель блеска: без него блик заливает всю освещенную сторону
-            const GLfloat shininess = mat.Ns > 0.0f ? qMin(mat.Ns, 128.0f) : 32.0f;
-            glMaterialfv(GL_FRONT_AND_BACK, GL_AMBIENT,  ka);
-            glMaterialfv(GL_FRONT_AND_BACK, GL_DIFFUSE,  kd);
-            glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR, ks);
-            glMaterialf (GL_FRONT_AND_BACK, GL_SHININESS, shininess);
-
-            glBegin(GL_TRIANGLES);
-            for (size_t j = 0; j + 2 < curMesh.Indices.size(); j += 3)
-            {
-                for(size_t k = 0; k < 3; k++)
-                {
-                    const objl::Vertex &v = curMesh.Vertices[curMesh.Indices[j + k]];
-                    glNormal3f(v.Normal.x, v.Normal.y, v.Normal.z);
-                    glVertex3f(v.Position.x, v.Position.y, v.Position.z);
-                }
-            }
-            glEnd();
+            drawModelMesh(curMesh, alpha, aircraft && navigationLights);
         }
         glEndList();
+    }
+    if (aircraft) {
+        for (const AircraftJoint &joint : npuJoints) {
+            const GLuint list = glGenLists(1);
+            obj->animatedLists.append(list);
+            glNewList(list, GL_COMPILE);
+            for (const objl::Mesh &mesh : obj->file.LoadedMeshes) {
+                const QString name = QString::fromStdString(mesh.MeshName);
+                if (belongsToJoint(name, joint))
+                    drawModelMesh(mesh, 1.0f, false);
+            }
+            glEndList();
+        }
     }
 }
 void view3DArea::drawObject(T3DObject *obj,
@@ -1246,12 +1561,16 @@ void view3DArea::drawObject(T3DObject *obj,
     glDisable(GL_BLEND);
     glEnable(GL_DEPTH_TEST);
     glDisable(GL_COLOR_MATERIAL);
+    glDisable(GL_TEXTURE_2D);
     glShadeModel(GL_SMOOTH);
 
     glEnable(GL_LIGHTING);
     glEnable(GL_LIGHT0);
-    // освещаем обе стороны граней: у части моделей нормали направлены внутрь
-    glLightModeli(GL_LIGHT_MODEL_TWO_SIDE, GL_TRUE);
+    const bool npuAircraft = obj->code == NpuTelemetry::aircraftModelCode;
+    // У прежних моделей могут встречаться грани с обратным порядком вершин.
+    glLightModeli(GL_LIGHT_MODEL_TWO_SIDE, npuAircraft ? GL_FALSE : GL_TRUE);
+    if (npuAircraft)
+        glLightModeli(GL_LIGHT_MODEL_LOCAL_VIEWER, GL_TRUE);
 
     // направленный источник света - солнце
     const glm::vec3 sun = skyView.sunDirection();
@@ -1259,11 +1578,33 @@ void view3DArea::drawObject(T3DObject *obj,
     GLfloat ambLight[]  = {0.35f, 0.35f, 0.38f, 1.0f};
     GLfloat difLight[]  = {0.85f, 0.85f, 0.80f, 1.0f};
     GLfloat specLight[] = {0.6f, 0.6f, 0.6f, 1.0f};
+    const float light = 0.11f + 0.89f * skyView.daylight();
+    const glm::vec3 tint = skyView.sunTint();
+    const GLfloat ambient[] = {0.2f * light, 0.2f * light, 0.23f * light, 1.0f};
+    glLightModelfv(GL_LIGHT_MODEL_AMBIENT, ambient);
+    for (int i = 0; i < 3; ++i) {
+        ambLight[i] *= light;
+        difLight[i] *= light * tint[i] * skyView.directSunlight();
+        specLight[i] *= light * tint[i] * skyView.directSunlight();
+    }
 
     glLightfv(GL_LIGHT0, GL_POSITION, pos);
     glLightfv(GL_LIGHT0, GL_AMBIENT, ambLight);
     glLightfv(GL_LIGHT0, GL_DIFFUSE, difLight);
     glLightfv(GL_LIGHT0, GL_SPECULAR, specLight);
+    if (npuAircraft) {
+        // Рассеянный свет неба и отражение земли сохраняют объём в тени.
+        const GLfloat skyDirection[] = {-sun.x, 0.75f, -sun.z, 0.0f};
+        const GLfloat skyLight[] = {0.21f * light, 0.25f * light, 0.34f * light, 1.0f};
+        const GLfloat groundDirection[] = {0.0f, -1.0f, 0.0f, 0.0f};
+        const GLfloat groundLight[] = {0.15f * light, 0.14f * light, 0.12f * light, 1.0f};
+        glEnable(GL_LIGHT1);
+        glLightfv(GL_LIGHT1, GL_POSITION, skyDirection);
+        glLightfv(GL_LIGHT1, GL_DIFFUSE, skyLight);
+        glEnable(GL_LIGHT2);
+        glLightfv(GL_LIGHT2, GL_POSITION, groundDirection);
+        glLightfv(GL_LIGHT2, GL_DIFFUSE, groundLight);
+    }
 
     glTranslatef(pos_x,
                  pos_y,
@@ -1281,12 +1622,31 @@ void view3DArea::drawObject(T3DObject *obj,
     if(obj->displayList == 0)
         compileObject(obj);
     glCallList(obj->displayList);
+    for (int i = 0; i < obj->animatedLists.size(); ++i) {
+        const AircraftJoint &joint = npuJoints[i];
+        const bool propeller = joint.control == &AircraftControls::rpm;
+        const float value = aircraftControls.*(joint.control);
+        if ((propeller && propellerBlurred) || (joint.retractable && value <= 0.001f))
+            continue;
+        const float angle = propeller ? float(propellerPhase)
+                                      : joint.angleFactor * (joint.retractable ? 1.0f - value : value);
+        glPushMatrix();
+        glTranslatef(joint.pivot[0], joint.pivot[1], joint.pivot[2]);
+        glRotatef(angle, joint.axis[0], joint.axis[1], joint.axis[2]);
+        glTranslatef(-joint.pivot[0], -joint.pivot[1], -joint.pivot[2]);
+        glCallList(obj->animatedLists[i]);
+        glPopMatrix();
+    }
+    if (npuAircraft && navigationLights)
+        drawNavigationLights(skyView.daylight());
 
     // прозрачные части (остекление) - с полупрозрачностью, без записи глубины
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glDepthMask(GL_FALSE);
     glCallList(obj->transparentList);
+    if (npuAircraft && propellerBlurred)
+        drawPropellerBlur(skyView.daylight());
 
     glPopAttrib();
     glPopMatrix();
@@ -1331,53 +1691,148 @@ void view3DArea::drawILS()
     }
     hud.draw(this, data, targets);
 }
-void view3DArea::drawStateLine()
+void view3DArea::toggleFlightDisplay()
 {
-    QString prefix;
-    if(cameraToObjIndex == 0)
-        prefix=tr("our aircraft");
-    else if(cameraToObjIndex>0)
-        prefix=tr("target #")+QString::number(cameraToObjIndex);
-    else
-        prefix=tr("no select");
-    if(cameraToThisObj != nullptr)
-        prefix += QString(" (id %1)").arg(cameraToThisObj->id);
-    prefix += QString(", objects: %1").arg(net.getVehicleObj()->size());
-    if(net.isRecording())
-        prefix += "  [REC]";
-    if(net.isPlaying())
-        prefix += QString("  [%1 %2 / %3 s]")
-                .arg(playPaused ? "||" : ">")
-                .arg(playPosMs / 1000.0, 0, 'f', 1)
-                .arg(net.playbackDuration() / 1000.0, 0, 'f', 1);
-    drawText((width()/2)-20,height()-20,"Current Object="+prefix);
+    if (!flightDisplay)
+        flightDisplay = new FlightDisplay(this);
+    if (flightDisplay->isVisible()) {
+        flightDisplay->hide();
+        return;
+    }
+    flightDisplay->show();
+    updateFlightDisplay();
+    flightDisplay->raise();
+}
 
-    drawText((width()/2)-20,height()-40,"Time="+QString::number(globalTime));
+void view3DArea::updateFlightDisplay()
+{
+    if (!flightDisplay || !flightDisplay->isVisible())
+        return;
+    FlightDisplayData data;
+    if (const auto *aircraft = cameraToThisObj) {
+        const bool live = aircraft->id == NpuTelemetry::aircraftId;
+        const qint64 now = sceneClock.elapsed();
+        data.valid = !live || npuTelemetry.isCurrent(now);
+        data.altitude = aircraft->cg_y;
+        if (!live || npuTelemetry.hasHeading(now))
+            data.heading = std::fmod(360.0 - radianToGrad(aircraft->psi), 360.0);
+        if (!live || npuTelemetry.hasPitch(now))
+            data.pitch = radianToGrad(aircraft->tan);
+        if (!live || npuTelemetry.hasRoll(now))
+            data.roll = radianToGrad(aircraft->gamma);
+        if (!live || npuTelemetry.hasSpeed(now))
+            data.speed = aircraft->vc;
+    }
+    flightDisplay->setData(data);
+}
+
+void view3DArea::drawStateLine(double sceneRange)
+{
+    if (!textIsEnabled())
+        return;
+    QStringList flight;
+    if (cameraToThisObj)
+        flight << tr("Сопровождение · объект %1").arg(cameraToThisObj->id);
+    else
+        flight << tr("Свободная камера");
+    flight << tr("Объектов %1 · время %2 с").arg(net.getVehicleObj()->size()).arg(globalTime, 0, 'f', 1);
+    if (net.isRecording())
+        flight << tr("Идёт запись");
+    if (net.isPlaying())
+        flight << tr("%1 · %2 / %3 с").arg(playPaused ? tr("Пауза") : tr("Воспроизведение"))
+                  .arg(playPosMs / 1000.0, 0, 'f', 1).arg(net.playbackDuration() / 1000.0, 0, 'f', 1);
+
     if (npuTelemetry.active() && !net.isPlaying() && !dataFromTXTFile) {
-        const auto status = npuTelemetry.isCurrent(sceneClock.elapsed()) ? tr("ВПНП · данные актуальны") :
-                            npuTelemetry.hasPosition() ? tr("ВПНП · данные потеряны") : tr("ВПНП · ожидание координат от НПУ");
-        drawText(12, 24, status);
-        if (terra && terrainStreaming && cameraToThisObj &&
-            cameraToThisObj->id == NpuTelemetry::aircraftId &&
-            npuTelemetry.isCurrent(sceneClock.elapsed())) {
-            const Vec position = terrainCoordinates(Vec(cameraToThisObj->cg_x, cameraToThisObj->cg_y,
-                                                        cameraToThisObj->cg_z), rotMap, offsetMapX, offsetMapZ);
-            double elevation = 0.0;
-            const QString ground = streamer->groundHeight(position.x, position.z, elevation)
-                ? tr("Рельеф %1 м · Над рельефом %2 м").arg(qRound(elevation)).arg(qRound(position.y - elevation))
-                : tr("Рельеф: нет данных о высоте");
-            drawText(12, 44, ground);
+        const bool current = npuTelemetry.isCurrent(sceneClock.elapsed());
+        flight << (current ? tr("ВПНП · данные актуальны") :
+                   npuTelemetry.hasPosition() ? tr("ВПНП · данные потеряны") : tr("ВПНП · ожидание координат"));
+        if (terra && (terrainStreaming || localTerrainMapSelected) && current &&
+            cameraToThisObj && cameraToThisObj->id == NpuTelemetry::aircraftId) {
+            bool hasElevation;
+            const double height = groundSurface(cameraToThisObj->cg_x, cameraToThisObj->cg_z, &hasElevation);
+            flight << (hasElevation
+                ? tr("Рельеф %1 м · над рельефом %2 м").arg(qRound(height)).arg(qRound(cameraToThisObj->cg_y - height))
+                : tr("Высоты рельефа недоступны"));
         }
     }
-    // подпись источника спутниковых снимков (условие лицензии)
-    if(terra == true && ((terrainStreaming && streamer->hasImagery()) ||
-                         (terrainStreaming == false && terrainTexture != 0 && terrainImagery)))
-    {
-        QFont small;
-        small.setPointSize(7);
-        drawText(4, height() - 4, terrainStreaming ? streamer->imagerySource() : streamer->imageryAttribution, small);
+
+    if (terra && terrainStreaming && !streamer->loadingStatus().isEmpty())
+        flight << streamer->loadingStatus();
+    if (astronomicalSky) {
+        const QDateTime time = fixedSkyTime.isValid() ? fixedSkyTime : QDateTime::currentDateTimeUtc();
+        flight << tr("Небо · %1 UTC").arg(time.toUTC().toString(QStringLiteral("dd.MM.yyyy HH:mm")));
     }
-    drawText((width()/2)-20,height()-10,"Time="+QString::number(globalTimeDebug));
+
+    QString source;
+    if (terra && terrainImagery) {
+        if (terrainStreaming && streamer->hasImagery())
+            source = streamer->imagerySource();
+        else if (!terrainStreaming && terrainTexture != 0)
+            source = localTerrainMapSelected ? tr("Растр из локального файла") : streamer->imageryAttribution;
+    }
+
+    QPainter painter(this);
+    QFont font = QApplication::font();
+    font.setPixelSize(13);
+    painter.setFont(font);
+    const QFontMetrics metrics(font);
+    constexpr int margin = 12, pad = 9, gap = 4;
+    const int available = qMax(1, width() - 2 * margin);
+
+    auto drawPanel = [&](const QStringList &lines, int anchor, int top, int maxWidth, bool right, bool bottom = false) {
+        if (lines.isEmpty())
+            return 0;
+        const int contentWidth = qMax(1, maxWidth - 2 * pad);
+        const int flags = Qt::AlignLeft | Qt::AlignTop | Qt::TextWordWrap;
+        QVector<QSize> sizes;
+        int neededWidth = 1;
+        int neededHeight = 0;
+        for (const QString &line : lines) {
+            const QRect text = metrics.boundingRect(QRect(0, 0, contentWidth, height()), flags, line);
+            neededWidth = qMax(neededWidth, qMin(contentWidth, text.width()));
+            sizes.append(QSize(qMax(1, text.width()), qMax(metrics.height(), text.height())));
+            neededHeight += sizes.constLast().height();
+        }
+        const int boxWidth = neededWidth + 2 * pad;
+        const int boxHeight = neededHeight + gap * (lines.size() - 1) + 2 * pad;
+        const QRect panel(right ? anchor - boxWidth : anchor, bottom ? top - boxHeight : top, boxWidth, boxHeight);
+        painter.fillRect(panel, QColor(13, 23, 37, 196));
+        painter.setPen(QColor(237, 244, 252));
+        int y = panel.y() + pad;
+        for (int i = 0; i < lines.size(); ++i) {
+            painter.drawText(QRect(panel.x() + pad, y, contentWidth, sizes[i].height()), flags, lines[i]);
+            y += sizes[i].height() + gap;
+        }
+        return boxHeight;
+    };
+
+    const bool sideBySide = width() >= 690;
+    const int flightHeight = drawPanel(flight, margin, margin,
+                                       sideBySide ? available * 3 / 5 : available, false);
+    QStringList details;
+    if (currentFPS() > 0.0)
+        details << tr("%1 кадр/с").arg(currentFPS(), 0, 'f', 0);
+    if (info) {
+        auto triple = [](const QString &label, double x, double y, double z) {
+            return QStringLiteral("%1  %2 / %3 / %4").arg(label)
+                .arg(x, 0, 'f', 1).arg(y, 0, 'f', 1).arg(z, 0, 'f', 1);
+        };
+        details << tr("Дальность сцены %1 м").arg(sceneRange, 0, 'f', 0)
+                << triple(tr("Курс / крен / тангаж"), curPsi, curGamma, curTeta)
+                << triple(tr("Координаты X/Y/Z"), curX, curY, curZ)
+                << triple(tr("Скорость X/Y/Z"), curVx_g, curVy_g, curVz_g)
+                << triple(tr("Скорость в осях борта"), curVx_c, curVy_c, curVz_c)
+                << triple(tr("Угловая скорость"), curWx, curWy, curWz)
+                << triple(tr("Перегрузка X/Y/Z"), curNxa, curNya, curNza)
+                << tr("Атака %1° · скольжение %2°").arg(curAlfa, 0, 'f', 1).arg(curBeta, 0, 'f', 1)
+                << tr("Широта %1° · долгота %2°").arg(curFi, 0, 'f', 4).arg(curUnt, 0, 'f', 4);
+    }
+    if (sideBySide)
+        drawPanel(details, width() - margin, margin, available * 2 / 5 - margin, true);
+    else
+        drawPanel(details, margin, margin + flightHeight + gap, available, false);
+    if (!source.isEmpty())
+        drawPanel({source}, margin, height() - margin, available, false, true);
 }
 void view3DArea::drawVecLine()
 {
@@ -1430,6 +1885,14 @@ void view3DArea::drawTerra()
     GLfloat ambLight[]  = {0.38f, 0.40f, 0.45f, 1.0f};
     GLfloat difLight[]  = {0.85f, 0.83f, 0.76f, 1.0f};
     GLfloat noSpec[]    = {0.0f, 0.0f, 0.0f, 1.0f};
+    const float light = 0.09f + 0.91f * skyView.daylight();
+    const glm::vec3 tint = skyView.sunTint();
+    const GLfloat ambient[] = {0.2f * light, 0.2f * light, 0.22f * light, 1.0f};
+    glLightModelfv(GL_LIGHT_MODEL_AMBIENT, ambient);
+    for (int i = 0; i < 3; ++i) {
+        ambLight[i] *= light;
+        difLight[i] *= light * tint[i] * skyView.directSunlight();
+    }
     glEnable(GL_LIGHTING);
     glEnable(GL_LIGHT0);
     glLightModeli(GL_LIGHT_MODEL_TWO_SIDE, GL_FALSE);
@@ -1455,6 +1918,7 @@ void view3DArea::drawTerra()
         outerGroundHeight = -50.0f;
     }else
     {
+        glPushMatrix();
         // рельеф не меняется между кадрами - формируем список отображения
         // заново только после загрузки новой карты
         if(terrainList == 0 || terrainListVersion != terrain->version)
@@ -1534,6 +1998,13 @@ void view3DArea::drawTerra()
                 glBindTexture(GL_TEXTURE_2D, 0);
             }
         }
+        if (localTerrainMapSelected && npuTelemetry.hasPosition()) {
+            // Привязка центра файла ASC к системе координат первого пакета НПУ.
+            const TerrainGridPlacement grid = placeTerrainGrid(*terrain->mapH, *streamer);
+            glTranslated(grid.x, 0.0, grid.z);
+            glScaled(1.0, 1.0, grid.eastScale);
+            glEnable(GL_NORMALIZE);
+        }
         if(terrainImagery && terrainTexture != 0)
         {
             glEnable(GL_TEXTURE_2D);
@@ -1544,7 +2015,10 @@ void view3DArea::drawTerra()
             glDisable(GL_TEXTURE_2D);
         }else
             glCallList(terrainList);
+        glPopMatrix();
     }
+    if (showBuildings && !buildings.footprints().isEmpty())
+        drawBuildings();
     glPopMatrix();
 
     // за пределами карты продолжаем землю плоскостью до горизонта,
@@ -1575,7 +2049,102 @@ void view3DArea::drawTerra()
     }
     glPopAttrib();
 }
+void view3DArea::drawBuildings()
+{
+    constexpr double earthRadius = 6371000.0;
+    double latitude = streamer->originLat();
+    double longitude = streamer->originLon();
+    if (!terrainStreaming && !npuTelemetry.hasPosition() && terrain->loadCompleate) {
+        const TASCII_MAP &map = *terrain->mapH;
+        latitude = map.yllcorner + (map.nrows - 1) * map.cellsize / 2.0;
+        longitude = map.xllcorner + (map.ncols - 1) * map.cellsize / 2.0;
+    }
+    const double metres = earthRadius * M_PI / 180.0;
+    const double eastMetres = metres * cos(gradToRadian(latitude));
+    auto toMap = [&](const QPointF &coordinate) {
+        return Vec((coordinate.y() - latitude) * metres, 0.0,
+                   remainder(coordinate.x() - longitude, 360.0) * eastMetres);
+    };
+    const double angle = gradToRadian(rotMap);
+    const double cs = cos(angle), sn = sin(angle);
+    const Vec focus = terrainCoordinates(camera()->position(), rotMap, offsetMapX, offsetMapZ);
+    auto groundAt = [&](const Vec &point) {
+        const double x = point.x + offsetMapX, z = point.z + offsetMapZ;
+        return groundSurface(x * cs + z * sn, -x * sn + z * cs);
+    };
+    constexpr double drawDistance = 18000.0;
+
+    for (const auto &building : buildings.footprints()) {
+        const Vec center = toMap(building.center);
+        if ((center - Vec(focus.x, 0.0, focus.z)).squaredNorm() > drawDistance * drawDistance)
+            continue;
+        double roof = groundAt(center);
+        QVector<QVector<Vec>> walls;
+        for (const auto &ring : building.rings) {
+            QVector<Vec> wall;
+            wall.reserve(ring.size());
+            for (const QPointF &coordinate : ring) {
+                Vec vertex = toMap(coordinate);
+                const double ground = groundAt(vertex);
+                roof = qMax(roof, ground);
+                vertex.y = ground - 0.5;
+                wall.append(vertex);
+            }
+            walls.append(std::move(wall));
+        }
+        roof += building.height;
+
+        glColor3f(0.74f, 0.68f, 0.57f);
+        glBegin(GL_QUADS);
+        for (const auto &ring : walls) {
+            for (int i = 0; i < ring.size(); ++i) {
+                const Vec &a = ring[i], &b = ring[(i + 1) % ring.size()];
+                const double dx = b.x - a.x, dz = b.z - a.z;
+                const double length = hypot(dx, dz);
+                if (length <= 1e-6)
+                    continue;
+                glNormal3d(-dz / length, 0.0, dx / length);
+                glVertex3d(a.x, a.y, a.z);
+                glVertex3d(b.x, b.y, b.z);
+                glVertex3d(b.x, roof, b.z);
+                glVertex3d(a.x, roof, a.z);
+            }
+        }
+        glEnd();
+
+        glColor3f(0.48f, 0.25f, 0.19f);
+        glNormal3f(0.0f, 1.0f, 0.0f);
+        glBegin(GL_TRIANGLES);
+        for (const QPointF &coordinate : building.roofTriangles) {
+            const Vec vertex = toMap(coordinate);
+            glVertex3d(vertex.x, roof, vertex.z);
+        }
+        glEnd();
+    }
+}
+
 //! отрисовка неба
+void view3DArea::updateObservation()
+{
+    if (!astronomicalSky) {
+        skyView.setObservation(false, 0.0, 0.0, 0);
+        return;
+    }
+    double lat = streamer->originLat();
+    double lon = streamer->originLon();
+    if (!terrainStreaming && !npuTelemetry.hasPosition() && terrain->loadCompleate) {
+        const TASCII_MAP &map = *terrain->mapH;
+        lat = map.yllcorner + (map.nrows - 1) * map.cellsize / 2.0;
+        lon = map.xllcorner + (map.ncols - 1) * map.cellsize / 2.0;
+    }
+    const Vec position = camera()->position();
+    constexpr double earthRadius = 6371000.0;
+    const double cosLat = cos(gradToRadian(qBound(-89.0, lat, 89.0)));
+    lon += radianToGrad(position.z / (earthRadius * cosLat));
+    lat = qBound(-90.0, lat + radianToGrad(position.x / earthRadius), 90.0);
+    const QDateTime time = fixedSkyTime.isValid() ? fixedSkyTime : QDateTime::currentDateTimeUtc();
+    skyView.setObservation(true, lat, lon, time.toMSecsSinceEpoch());
+}
 void view3DArea::drawSky()
 {
     // купол должен лежать между ближней и дальней плоскостями отсечения
@@ -1595,20 +2164,24 @@ void view3DArea::drawClouds()
 }
 void view3DArea::keyReleaseEvent(QKeyEvent *e)
 {
+    const bool npuChase = cameraToThisObj && cameraToThisObj->id == NpuTelemetry::aircraftId && !cameraUp;
+    const float step = npuChase ? 3.0f : 50.0f;
     switch (e->key())
     {
         case Qt::Key_Right: {horFilter->setFilterValue(0.0);   break;}
         case Qt::Key_Left:  {horFilter->setFilterValue(0.0);   break;}
         case Qt::Key_Up:    {verFilter->setFilterValue(0.0);   break;}
         case Qt::Key_Down:  {verFilter->setFilterValue(0.0);   break;}
-        case Qt::Key_A:     {vecCameraInTargetSystem.z-=50;    break;}
-        case Qt::Key_D:     {vecCameraInTargetSystem.z+=50;    break;}
-        case Qt::Key_W:     {vecCameraInTargetSystem.y-=50;    break;}
-        case Qt::Key_S:     {vecCameraInTargetSystem.y+=50;    break;}
+        case Qt::Key_A:     {vecCameraInTargetSystem.z-=step;    break;}
+        case Qt::Key_D:     {vecCameraInTargetSystem.z+=step;    break;}
+        case Qt::Key_W:     {vecCameraInTargetSystem.y-=step;    break;}
+        case Qt::Key_S:     {vecCameraInTargetSystem.y+=step;    break;}
         case Qt::Key_Plus:
         {
             if(cameraUp==true)
                 vecCameraInTargetSystem.y+=250;
+            else if (npuChase)
+                vecCameraInTargetSystem *= qMax(0.8f, 12.0f / qMax(12.0f, glm::length(vecCameraInTargetSystem)));
             else
                 vecCameraInTargetSystem.x+=50;
             break;
@@ -1617,6 +2190,8 @@ void view3DArea::keyReleaseEvent(QKeyEvent *e)
         {
             if(cameraUp==true)
                 vecCameraInTargetSystem.y-=250;
+            else if (npuChase)
+                vecCameraInTargetSystem *= 1.25f;
             else
                 vecCameraInTargetSystem.x-=50;
 
@@ -1716,6 +2291,7 @@ void view3DArea::keyPressEvent(QKeyEvent *e)
         }
         break;
     }
+    case Qt::Key_F8:   {toggleFlightDisplay(); break;}
     case Qt::Key_Z:
     {
         setting->show();
