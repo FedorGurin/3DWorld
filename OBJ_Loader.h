@@ -14,6 +14,9 @@
 // fStream - STD File I/O Library
 #include <fstream>
 #include <functional>
+#include <locale>
+#include <sstream>
+#include <stdexcept>
 
 // Math.h - STD math Library
 #include <math.h>
@@ -273,6 +276,17 @@ namespace objl
 		}
 
 	private:
+		static float parseFloat(const std::string &token)
+		{
+			// Wavefront uses a decimal point regardless of the application's locale.
+			std::istringstream number(token);
+			number.imbue(std::locale::classic());
+			float value;
+			if (!(number >> value))
+				throw std::invalid_argument("Invalid Wavefront number: " + token);
+			return value;
+		}
+
 		bool loadGeometry(std::istream &file, const std::function<void(const std::string &)> &openMaterials)
 		{
 			if (!file)
@@ -382,9 +396,9 @@ namespace objl
                     glm::vec3 vpos;
                     split(tail(curline), spos, " ");
 
-                    vpos.x = std::stof(spos[0]);
-                    vpos.y = std::stof(spos[1]);
-                    vpos.z = std::stof(spos[2]);
+                    vpos.x = parseFloat(spos[0]);
+                    vpos.y = parseFloat(spos[1]);
+                    vpos.z = parseFloat(spos[2]);
 
 					Positions.push_back(vpos);
 				}
@@ -395,8 +409,8 @@ namespace objl
                     glm::vec2 vtex;
                     split(tail(curline), stex, " ");
 
-                    vtex.x = std::stof(stex[0]);
-                    vtex.y = std::stof(stex[1]);
+                    vtex.x = parseFloat(stex[0]);
+                    vtex.y = parseFloat(stex[1]);
 
 					TCoords.push_back(vtex);
 				}
@@ -407,9 +421,9 @@ namespace objl
                     glm::vec3 vnor;
                     split(tail(curline), snor, " ");
 
-                    vnor.x = std::stof(snor[0]);
-                    vnor.y = std::stof(snor[1]);
-                    vnor.z = std::stof(snor[2]);
+                    vnor.x = parseFloat(snor[0]);
+                    vnor.y = parseFloat(snor[1]);
+                    vnor.z = parseFloat(snor[2]);
 
 					Normals.push_back(vnor);
 				}
@@ -870,9 +884,9 @@ namespace objl
 					if (temp.size() != 3)
 						continue;
 
-                    tempMaterial.Ka.x = std::stof(temp[0]);
-                    tempMaterial.Ka.y = std::stof(temp[1]);
-                    tempMaterial.Ka.z = std::stof(temp[2]);
+                    tempMaterial.Ka.x = parseFloat(temp[0]);
+                    tempMaterial.Ka.y = parseFloat(temp[1]);
+                    tempMaterial.Ka.z = parseFloat(temp[2]);
 				}
 				// Diffuse Color
                 if (firstToken(curline) == "Kd")
@@ -883,9 +897,9 @@ namespace objl
 					if (temp.size() != 3)
 						continue;
 
-                    tempMaterial.Kd.x = std::stof(temp[0]);
-                    tempMaterial.Kd.y = std::stof(temp[1]);
-                    tempMaterial.Kd.z = std::stof(temp[2]);
+                    tempMaterial.Kd.x = parseFloat(temp[0]);
+                    tempMaterial.Kd.y = parseFloat(temp[1]);
+                    tempMaterial.Kd.z = parseFloat(temp[2]);
 				}
 				// Specular Color
                 if (firstToken(curline) == "Ks")
@@ -896,24 +910,24 @@ namespace objl
 					if (temp.size() != 3)
 						continue;
 
-                    tempMaterial.Ks.x = std::stof(temp[0]);
-                    tempMaterial.Ks.y = std::stof(temp[1]);
-                    tempMaterial.Ks.z = std::stof(temp[2]);
+                    tempMaterial.Ks.x = parseFloat(temp[0]);
+                    tempMaterial.Ks.y = parseFloat(temp[1]);
+                    tempMaterial.Ks.z = parseFloat(temp[2]);
 				}
 				// Specular Exponent
                 if (firstToken(curline) == "Ns")
 				{
-                    tempMaterial.Ns = std::stof(tail(curline));
+                    tempMaterial.Ns = parseFloat(tail(curline));
 				}
 				// Optical Density
                 if (firstToken(curline) == "Ni")
 				{
-                    tempMaterial.Ni = std::stof(tail(curline));
+                    tempMaterial.Ni = parseFloat(tail(curline));
 				}
 				// Dissolve
                 if (firstToken(curline) == "d")
 				{
-                    tempMaterial.d = std::stof(tail(curline));
+                    tempMaterial.d = parseFloat(tail(curline));
 				}
 				// Illumination
                 if (firstToken(curline) == "illum")
