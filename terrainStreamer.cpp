@@ -136,6 +136,24 @@ QString TerrainStreamer::imagerySource() const
     return offlineTiles || imageryAttribution.isEmpty() ? local : local + " · " + imageryAttribution;
 }
 
+TerrainStreamer::OverviewTile TerrainStreamer::overviewTile(int zoom, int x, int y, bool satellite) const
+{
+    if (satellite && !imageryEnabled)
+        return {};
+    OverviewTile tile;
+    tile.cachePath = satellite ? imagePath(zoom, x, y) : tilePath(zoom, x, y);
+    if (satellite) {
+        tile.image = visualVarTiles.load(zoom, x, y);
+        if (tile.image.isNull())
+            tile.image.load(tile.cachePath);
+    } else {
+        tile.image = localElevation(zoom, x, y);
+    }
+    if (!offlineTiles && tile.image.isNull())
+        tile.url = makeUrl(satellite ? imageryUrl : urlTemplate, zoom, x, y);
+    return tile;
+}
+
 void TerrainStreamer::releaseGeometry(TTile &tile)
 {
     for(GLuint list : tile.listColor)

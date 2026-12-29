@@ -1,4 +1,5 @@
 #include "view3DArea.h"
+#include "fullereneGlobe.h"
 
 #include <string.h>
 #include <stdlib.h>
@@ -11,6 +12,8 @@
 #include "QGLViewer/manipulatedCameraFrame.h"
 #include <QMessageBox>
 #include <QKeyEvent>
+#include <QMouseEvent>
+#include <QWheelEvent>
 #include <QApplication>
 #include <QPainter>
 #include <QFontMetrics>
@@ -31,6 +34,7 @@ using namespace qglviewer;
 static constexpr double defaultNearCoefficient = 0.0001;
 
 namespace {
+constexpr double globeDistance = 180000.0;
 constexpr GLfloat propellerHubX = -1.88f;
 constexpr GLfloat propellerHubY = 2.035f;
 struct AircraftJoint {
@@ -293,11 +297,15 @@ view3DArea::view3DArea():QGLViewer()
     connect(setting, &FormSettings::astronomicalSky, this, [this](bool enabled, const QDateTime &time) {
         astronomicalSky = enabled;
         fixedSkyTime = time;
+        if (globe && globe->isVisible())
+            globe->setSkyTime(enabled, time);
+        update();
     });
     connect(setting, &FormSettings::groundTrack, this, [this](bool enabled) {
         groundTrack = enabled;
     });
     connect(setting, &FormSettings::flightDisplayRequested, this, &view3DArea::toggleFlightDisplay);
+    connect(setting, &FormSettings::globeRequested, this, &view3DArea::showGlobe);
     connect(setting, &FormSettings::buildingFileSelected, this, [this](const QString &path) {
         loadBuildings(path);
     });
@@ -430,6 +438,7 @@ void view3DArea::setLocalTileSettings(const QString &settingsFile, bool offline,
     streamer->setLocalTiles(VisualVarTiles(visualVarSettingsFile), offlineTerrain, elevationDirectory);
     setting->setTerrainSource(offlineTerrain, visualVarSettingsFile, elevationDirectory);
     setting->setTerrainStatus({});
+    refreshGlobeTiles();
 }
 
 void view3DArea::receiveNpuPosition(qint64 nowMs)
@@ -497,6 +506,7 @@ void view3DArea::setImagery(bool value)
 {
     streamer->setImagery(value);
     terrainImagery = value;
+    refreshGlobeTiles();
 }
 void view3DArea::setSmoothing(bool value)
 {
@@ -737,8 +747,11 @@ void view3DArea::readAllModels()
     for(int i = 0; i < list3DObj.size(); i++)
     {
         T3DObject &obj = list3DObj[i];
-        bool loadout = obj.file.LoadFile(findDataFile(models[i].file).toStdString());
+        const QString path = findDataFile(models[i].file);
+        const bool loadout = obj.file.LoadFile(path.toStdString());
         statusLoad(loadout);
+        if (obj.code == NpuTelemetry::aircraftModelCode && loadout && obj.file.LoadedMaterials.empty())
+            qWarning("3DWorld: no materials for %s, using neutral paint", qPrintable(path));
         // радиус описанной сферы - для отсечения невидимых объектов
         for(const objl::Vertex &v : obj.file.LoadedVertices)
             obj.radius = qMax(obj.radius, glm::length(v.Position));
@@ -799,12 +812,8 @@ void view3DArea::init()
 
 }
 
-void view3DArea::draw()
+void view3DArea::paintGL()
 {
-    double d=0;
-    glDisable(GL_LIGHTING);
-
-
     // время сцены: реальные часы или позиция воспроизведения записи
     qint64 nowMs;
     if(net.isPlaying())
@@ -841,6 +850,14 @@ void view3DArea::draw()
     }
 
 
+    cameraToObject();
+    updateFlightDisplay();
+    if (globe && globe->isVisible()) {
+        updateGlobePosition();
+        return;
+    }
+
+    double d;
     if(cameraToThisObj != nullptr)
     {
         const double altitude = qMax(0.0, cameraToThisObj->cg_y);
@@ -859,10 +876,13 @@ void view3DArea::draw()
                                               (camera()->zClippingCoefficient() * d));
     }
     camera()->setZNearCoefficient(nearCoefficient);
-    if (!displaysInStereo()) {
-        camera()->loadProjectionMatrix();
-        glMatrixMode(GL_MODELVIEW);
-    }
+    QGLViewer::paintGL();
+}
+
+void view3DArea::draw()
+{
+    const double d = sceneRadius();
+    glDisable(GL_LIGHTING);
     updateObservation();
     ////////////////////////////////////////////////
     GLfloat fogColor[4];//= {0.1f, 0.1f, 0.5f, 1.0f}; // Цвет тумана
@@ -1286,11 +1306,6 @@ void view3DArea::animate()
 
     horFilter->refresh();
     verFilter->refresh();
-    refreshCameraObject();
-    //! установить камеру на объект
-    cameraToObject();
-    updateFlightDisplay();
-
     // отправка органов управления
     if(horFilter->delta()>10e-3 || verFilter->delta()>10e-3)
     {
@@ -1406,21 +1421,9 @@ void view3DArea::drawSolidObjects()
     QVector<TCandidate> full;
     // метки: x, y, z, размер точки
     QVector<float> marks;
-    const TSendVehicleVisSimple *solidCenter = &(list->first());
     for(int idx = 0; idx < list->size(); idx++)
     {
-        TSendVehicleVisSimple &i = (*list)[idx];
-        // если переданы географические координаты - пересчитываем их
-        // в декартовые относительно первого объекта
-        if(i.lam_geo != 0.0 || i.fi_geo != 0.0)
-        {
-            convertSphereToDekart(solidCenter->lam0_geo,
-                                  solidCenter->fi0_geo,
-                                  i.lam_geo,
-                                  i.fi_geo,
-                                  i.cg_x,
-                                  i.cg_z);
-        }
+        const TSendVehicleVisSimple &i = (*list)[idx];
         T3DObject *model = findObjByCode(i.code);
         const bool hasModel = model != nullptr && model->file.LoadedMeshes.empty() == false;
 
@@ -1560,6 +1563,7 @@ void view3DArea::drawObject(T3DObject *obj,
     glPushAttrib(GL_ENABLE_BIT | GL_LIGHTING_BIT | GL_DEPTH_BUFFER_BIT | GL_COLOR_BUFFER_BIT);
     glDisable(GL_BLEND);
     glEnable(GL_DEPTH_TEST);
+    glDepthMask(GL_TRUE);
     glDisable(GL_COLOR_MATERIAL);
     glDisable(GL_TEXTURE_2D);
     glShadeModel(GL_SMOOTH);
@@ -1708,6 +1712,11 @@ void view3DArea::updateFlightDisplay()
 {
     if (!flightDisplay || !flightDisplay->isVisible())
         return;
+    flightDisplay->setData(flightDisplayData());
+}
+
+FlightDisplayData view3DArea::flightDisplayData() const
+{
     FlightDisplayData data;
     if (const auto *aircraft = cameraToThisObj) {
         const bool live = aircraft->id == NpuTelemetry::aircraftId;
@@ -1720,10 +1729,184 @@ void view3DArea::updateFlightDisplay()
             data.pitch = radianToGrad(aircraft->tan);
         if (!live || npuTelemetry.hasRoll(now))
             data.roll = radianToGrad(aircraft->gamma);
-        if (!live || npuTelemetry.hasSpeed(now))
+        if (dataFromTXTFile) {
+            data.speed = txtSpeed;
+            data.groundSpeed = true;
+        } else if (!live || npuTelemetry.hasSpeed(now)) {
             data.speed = aircraft->vc;
+        } else if (npuTelemetry.hasGroundSpeed(now)) {
+            data.speed = npuTelemetry.groundSpeed();
+            data.groundSpeed = true;
+        }
+        if (live || aircraft->fi != 0.0 || aircraft->unt != 0.0) {
+            data.latitude = radianToGrad(aircraft->fi);
+            data.longitude = radianToGrad(aircraft->unt);
+        } else if (aircraft->fi_geo != 0.0 || aircraft->lam_geo != 0.0) {
+            data.latitude = radianToGrad(aircraft->fi_geo);
+            data.longitude = radianToGrad(aircraft->lam_geo);
+        }
+        if ((!live && !dataFromTXTFile) || (live && npuTelemetry.hasLoadFactor(now)))
+            data.loadFactor = aircraft->ny;
     }
-    flightDisplay->setData(data);
+    return data;
+}
+
+void view3DArea::showGlobe()
+{
+    if (!globe) {
+        globe = new FullereneGlobe(streamer, this);
+        connect(globe, &FullereneGlobe::localViewRequested, this, &view3DArea::restoreLocalView);
+        connect(globe, &FullereneGlobe::skyTimeShiftRequested, this, &view3DArea::shiftSkyTime);
+    } else if (globe->isVisible()) {
+        globe->setFocus();
+        return;
+    }
+    globe->selectEarth();
+    globe->setSkyTime(astronomicalSky, fixedSkyTime);
+    updateGlobePosition(true);
+    if (globeNeedsTiles) {
+        globe->reloadTiles();
+        globeNeedsTiles = false;
+    }
+    globe->setGeometry(rect());
+    globe->show();
+    globe->raise();
+    globe->setFocus();
+}
+
+void view3DArea::restoreLocalView()
+{
+    globe->hide();
+    const double returnDistance = globeDistance * 0.6;
+    if (cameraToThisObj) {
+        const float distance = glm::length(vecCameraInTargetSystem);
+        if (distance >= globeDistance)
+            vecCameraInTargetSystem *= float(returnDistance / distance);
+    } else {
+        const Vec pivot = camera()->pivotPoint();
+        const Vec offset = camera()->position() - pivot;
+        if (offset.norm() >= globeDistance)
+            camera()->setPosition(pivot + offset * (returnDistance / offset.norm()));
+    }
+    setFocus();
+    update();
+}
+
+void view3DArea::refreshGlobeTiles()
+{
+    globeNeedsTiles = true;
+    if (globe && globe->isVisible()) {
+        globe->reloadTiles();
+        globeNeedsTiles = false;
+    }
+}
+
+void view3DArea::updateGlobePosition(bool center)
+{
+    bool valid = false;
+    double lat = streamer->originLat();
+    double lon = streamer->originLon();
+    if (const auto *object = cameraToThisObj) {
+        if (object->id == NpuTelemetry::aircraftId && npuTelemetry.isCurrent(sceneClock.elapsed())) {
+            constexpr double radius = 6371000.0;
+            lat = radianToGrad(object->fi0_geo + object->cg_x / radius);
+            lon = radianToGrad(object->lam0_geo + object->cg_z / (radius * std::cos(object->fi0_geo)));
+            valid = true;
+        } else if (object->fi_geo != 0.0 || object->lam_geo != 0.0) {
+            lat = radianToGrad(object->fi_geo);
+            lon = radianToGrad(object->lam_geo);
+            valid = true;
+        }
+    }
+    valid = valid && std::isfinite(lat) && std::isfinite(lon);
+    if (!valid) {
+        lat = streamer->originLat();
+        lon = streamer->originLon();
+        if (localTerrainMapSelected && terrain->loadCompleate) {
+            const TASCII_MAP &map = *terrain->mapH;
+            lat = map.yllcorner + (map.nrows - 1) * map.cellsize / 2.0;
+            lon = map.xllcorner + (map.ncols - 1) * map.cellsize / 2.0;
+        }
+    }
+    lat = qBound(-90.0, lat, 90.0);
+    lon = std::remainder(lon, 360.0);
+    if (center)
+        globe->centerOn(lat, lon);
+    globe->setObjectPosition(valid, lat, lon);
+}
+
+void view3DArea::resizeEvent(QResizeEvent *event)
+{
+    QGLViewer::resizeEvent(event);
+    if (globe)
+        globe->setGeometry(rect());
+}
+
+void view3DArea::zoomFollowCamera(float factor)
+{
+    const float distance = glm::length(vecCameraInTargetSystem);
+    if (distance <= 0.0f)
+        vecCameraInTargetSystem = glm::vec3(-12.0f, 0, 0);
+    else
+        vecCameraInTargetSystem *= qMax(12.0f / distance, factor);
+    if (factor > 1.0f && glm::length(vecCameraInTargetSystem) >= globeDistance)
+        showGlobe();
+    update();
+}
+
+void view3DArea::wheelEvent(QWheelEvent *event)
+{
+    const int delta = event->angleDelta().y();
+    if (cameraToThisObj && delta != 0) {
+        zoomFollowCamera(std::pow(1.25f, -delta / 120.0f));
+        event->accept();
+        return;
+    }
+    QGLViewer::wheelEvent(event);
+    if (delta < 0 && (camera()->position() - camera()->pivotPoint()).norm() >= globeDistance)
+        showGlobe();
+}
+
+void view3DArea::shiftSkyTime(int pixels)
+{
+    if (pixels == 0)
+        return;
+    const QDateTime start = fixedSkyTime.isValid() ? fixedSkyTime : QDateTime::currentDateTimeUtc();
+    setting->showAstronomicalTime(start.addSecs(qint64(pixels) * 60));
+}
+
+void view3DArea::mousePressEvent(QMouseEvent *event)
+{
+    if (event->button() == Qt::MiddleButton && event->modifiers() == Qt::NoModifier) {
+        draggingSkyTime = true;
+        skyTimeDragX = event->pos().x();
+        event->accept();
+        return;
+    }
+    QGLViewer::mousePressEvent(event);
+}
+
+void view3DArea::mouseMoveEvent(QMouseEvent *event)
+{
+    if (draggingSkyTime && (event->buttons() & Qt::MiddleButton)) {
+        const int x = event->pos().x();
+        shiftSkyTime(x - skyTimeDragX);
+        skyTimeDragX = x;
+        event->accept();
+        return;
+    }
+    draggingSkyTime = false;
+    QGLViewer::mouseMoveEvent(event);
+}
+
+void view3DArea::mouseReleaseEvent(QMouseEvent *event)
+{
+    if (draggingSkyTime && event->button() == Qt::MiddleButton) {
+        draggingSkyTime = false;
+        event->accept();
+        return;
+    }
+    QGLViewer::mouseReleaseEvent(event);
 }
 
 void view3DArea::drawStateLine(double sceneRange)
@@ -1812,7 +1995,19 @@ void view3DArea::drawStateLine(double sceneRange)
     QStringList details;
     if (currentFPS() > 0.0)
         details << tr("%1 кадр/с").arg(currentFPS(), 0, 'f', 0);
-    if (info) {
+    if (cameraToThisObj) {
+        const FlightDisplayData data = flightDisplayData();
+        const auto measure = [&](double value, int decimals, const QString &unit) {
+            return data.valid && std::isfinite(value)
+                ? QLocale().toString(value, 'f', decimals) + unit : QStringLiteral("—");
+        };
+        details << tr("Широта  %1").arg(measure(data.latitude, 5, QStringLiteral("°")))
+                << tr("Долгота  %1").arg(measure(data.longitude, 5, QStringLiteral("°")))
+                << (data.groundSpeed ? tr("Путевая скорость  %1") : tr("Скорость  %1"))
+                       .arg(measure(data.speed * 3.6, 0, tr(" км/ч")))
+                << tr("Перегрузка  %1").arg(measure(data.loadFactor, 2, tr(" g")));
+    }
+    if (info && cameraToThisObj) {
         auto triple = [](const QString &label, double x, double y, double z) {
             return QStringLiteral("%1  %2 / %3 / %4").arg(label)
                 .arg(x, 0, 'f', 1).arg(y, 0, 'f', 1).arg(z, 0, 'f', 1);
@@ -1824,8 +2019,7 @@ void view3DArea::drawStateLine(double sceneRange)
                 << triple(tr("Скорость в осях борта"), curVx_c, curVy_c, curVz_c)
                 << triple(tr("Угловая скорость"), curWx, curWy, curWz)
                 << triple(tr("Перегрузка X/Y/Z"), curNxa, curNya, curNza)
-                << tr("Атака %1° · скольжение %2°").arg(curAlfa, 0, 'f', 1).arg(curBeta, 0, 'f', 1)
-                << tr("Широта %1° · долгота %2°").arg(curFi, 0, 'f', 4).arg(curUnt, 0, 'f', 4);
+                << tr("Атака %1° · скольжение %2°").arg(curAlfa, 0, 'f', 1).arg(curBeta, 0, 'f', 1);
     }
     if (sideBySide)
         drawPanel(details, width() - margin, margin, available * 2 / 5 - margin, true);
@@ -2177,26 +2371,13 @@ void view3DArea::keyReleaseEvent(QKeyEvent *e)
         case Qt::Key_W:     {vecCameraInTargetSystem.y-=step;    break;}
         case Qt::Key_S:     {vecCameraInTargetSystem.y+=step;    break;}
         case Qt::Key_Plus:
-        {
-            if(cameraUp==true)
-                vecCameraInTargetSystem.y+=250;
-            else if (npuChase)
-                vecCameraInTargetSystem *= qMax(0.8f, 12.0f / qMax(12.0f, glm::length(vecCameraInTargetSystem)));
-            else
-                vecCameraInTargetSystem.x+=50;
+            if (cameraToThisObj)
+                zoomFollowCamera(0.8f);
             break;
-        }
         case Qt::Key_Minus:
-        {
-            if(cameraUp==true)
-                vecCameraInTargetSystem.y-=250;
-            else if (npuChase)
-                vecCameraInTargetSystem *= 1.25f;
-            else
-                vecCameraInTargetSystem.x-=50;
-
+            if (cameraToThisObj)
+                zoomFollowCamera(1.25f);
             break;
-        }
 
         default:{QGLViewer::keyReleaseEvent(e);}
     };
@@ -2206,8 +2387,8 @@ void view3DArea::keyPressEvent(QKeyEvent *e)
 {
     switch (e->key())
     {
-    case Qt::Key_Plus : {radiusScene*=2.0; break;}
-    case Qt::Key_Minus: {radiusScene/=2.0; break;}
+    case Qt::Key_Plus : {if (!cameraToThisObj) radiusScene*=2.0; break;}
+    case Qt::Key_Minus: {if (!cameraToThisObj) radiusScene/=2.0; break;}
     case Qt::Key_A:     {break;}
     case Qt::Key_0    : {setCameraToObject(-1);break;}
     case Qt::Key_1    : {setCameraToObject(0);break;}
@@ -2291,6 +2472,7 @@ void view3DArea::keyPressEvent(QKeyEvent *e)
         }
         break;
     }
+    case Qt::Key_F7:   {showGlobe(); break;}
     case Qt::Key_F8:   {toggleFlightDisplay(); break;}
     case Qt::Key_Z:
     {
@@ -2509,7 +2691,8 @@ void view3DArea::cameraToObject()
     if(cameraToThisObj == nullptr)
         return;
 
-    glm::mat3 matr=signleCalcMatrix(cameraToThisObj);
+    const bool levelChase = cameraToThisObj->id == NpuTelemetry::aircraftId && !cameraUp && !cameraToBack;
+    glm::mat3 matr = (levelChase || cameraUp) ? signleCalcMatrixPsi(cameraToThisObj) : signleCalcMatrix(cameraToThisObj);
     glm::vec3 vec1(cameraToThisObj->cg_x,
                    cameraToThisObj->cg_y,
                    cameraToThisObj->cg_z);
@@ -2519,8 +2702,6 @@ void view3DArea::cameraToObject()
         vecCameraInTargetSystem.x=0.0;
         //vecCameraInTargetSystem.y=30000.0;
         vecCameraInTargetSystem.z=0.0;
-
-        matr=signleCalcMatrixPsi(cameraToThisObj);
     }
     glm::vec3 vecInObj=vecCameraInTargetSystem;
     vecCameraInGeoSys=vec1+(vecInObj*glm::transpose(matr));
@@ -2564,7 +2745,7 @@ void view3DArea::cameraToObject()
     curFi= radianToGrad(cameraToThisObj->fi);
     curUnt= radianToGrad(cameraToThisObj->unt);
 
-    if (cameraToThisObj->id == NpuTelemetry::aircraftId && !cameraUp && !cameraToBack) {
+    if (levelChase) {
         camera()->setUpVector(Vec(0.0, 1.0, 0.0));
         camera()->lookAt(Vec(vec1.x, vec1.y, vec1.z));
         return;

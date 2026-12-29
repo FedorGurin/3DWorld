@@ -1,0 +1,10 @@
+<RCC>
+    <qresource prefix="/globe">
+        <file alias="earth.jpg">resources/globe-overview.jpg</file>
+        <file alias="venus.jpg">resources/venus.jpg</file>
+        <file alias="mars.jpg">resources/mars.jpg</file>
+        <file alias="moon.jpg">resources/moon.jpg</file>
+        <file alias="gps.csv">resources/gps-orbits.csv</file>
+        <file alias="starlink.csv">resources/starlink-orbits.csv</file>
+    </qresource>
+</RCC>

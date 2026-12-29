@@ -127,6 +127,29 @@ void drawTape(QPainter &painter, const QRectF &rect, double value, int step, boo
                 known ? QLocale().toString(qRound64(value)) : QStringLiteral("—"));
 }
 
+void drawFlightParameters(QPainter &painter, const QRectF &rect, const FlightDisplayData &data)
+{
+    drawFrame(painter, rect);
+    const auto value = [&](double number, int decimals, const QString &unit) {
+        return data.valid && std::isfinite(number) ? QLocale().toString(number, 'f', decimals) + unit
+                                                   : QStringLiteral("—");
+    };
+    const QString labels[] = {QObject::tr("Широта"), QObject::tr("Долгота"), QObject::tr("Перегрузка")};
+    const QString values[] = {value(data.latitude, 5, QStringLiteral("°")),
+                              value(data.longitude, 5, QStringLiteral("°")),
+                              value(data.loadFactor, 2, QStringLiteral(" g"))};
+    qreal y = rect.top() + 7.0;
+    for (int i = 0; i < 3; ++i) {
+        setType(painter, 11);
+        painter.setPen(secondary);
+        painter.drawText(QRectF(rect.left() + 8, y, rect.width() - 16, 14), Qt::AlignLeft, labels[i]);
+        setType(painter, 13, true);
+        painter.setPen(foreground);
+        painter.drawText(QRectF(rect.left() + 8, y + 13, rect.width() - 16, 15), Qt::AlignRight, values[i]);
+        y += 29.0;
+    }
+}
+
 void drawHorizon(QPainter &painter, const QRectF &rect, const FlightDisplayData &data)
 {
     const bool orientationKnown = data.valid && std::isfinite(data.pitch) && std::isfinite(data.roll);
@@ -250,12 +273,15 @@ void FlightDisplay::paintEvent(QPaintEvent *)
                 data_.valid ? data_.heading : FlightDisplayData{}.heading);
 
     const qreal top = body.top() + headingHeight + gap;
-    const qreal side = qBound(77.0, body.width() * 0.16, 142.0);
+    const qreal side = qBound(112.0, body.width() * 0.16, 155.0);
     const qreal lowerHeight = body.bottom() - top;
+    constexpr qreal parametersHeight = 99.0;
     drawTape(painter, QRectF(body.left(), top, side, lowerHeight),
              data_.valid && data_.speed >= 0.0 ? data_.speed * 3.6 : FlightDisplayData{}.speed,
-             10, false, QObject::tr("СКОРОСТЬ"), QObject::tr("км/ч"));
+             10, false, data_.groundSpeed ? QObject::tr("ПУТЕВАЯ") : QObject::tr("СКОРОСТЬ"), QObject::tr("км/ч"));
     drawHorizon(painter, QRectF(body.left() + side + gap, top, body.width() - 2.0 * (side + gap), lowerHeight), data_);
-    drawTape(painter, QRectF(body.right() - side, top, side, lowerHeight),
+    drawTape(painter, QRectF(body.right() - side, top, side, lowerHeight - parametersHeight - gap),
              data_.valid ? data_.altitude : FlightDisplayData{}.altitude, 50, true, QObject::tr("ВЫСОТА"), QObject::tr("м"));
+    drawFlightParameters(painter, QRectF(body.right() - side, body.bottom() - parametersHeight,
+                                        side, parametersHeight), data_);
 }

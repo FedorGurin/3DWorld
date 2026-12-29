@@ -57,6 +57,8 @@ bool NpuTelemetry::read(qint64 nowMs, TSendVehicleVisSimple &aircraft)
         }
         lastPositionMs_ = nowMs;
         last_.time = nowMs / 1000.0;
+        last_.fi = latRad;
+        last_.unt = lonRad;
         last_.cg_x = (latRad - last_.fi0_geo) * earthRadius;
         last_.cg_y = altitude;
         const auto longitudeOffset = std::remainder(longitude - qRadiansToDegrees(last_.lam0_geo), 360.0);
@@ -77,11 +79,19 @@ bool NpuTelemetry::read(qint64 nowMs, TSendVehicleVisSimple &aircraft)
             last_.gamma = qDegreesToRadians(roll);
             rollMs_ = nowMs;
         }
-        const double speed = position.value(QStringLiteral("speed")).toDouble(unavailable);
-        if (std::isfinite(speed) && speed >= 0.0) {
-            last_.vc = speed;
-            speedMs_ = nowMs;
-        }
+        const auto readMeasurement = [&](const QString &key, double &value, qint64 &stamp, bool nonnegative) {
+            const QJsonValue field = position.value(key);
+            const double sample = field.toDouble(unavailable);
+            if (std::isfinite(sample) && (!nonnegative || sample >= 0.0)) {
+                value = sample;
+                stamp = nowMs;
+            } else if (field.isNull()) {
+                stamp = -1;
+            }
+        };
+        readMeasurement(QStringLiteral("speed"), last_.vc, speedMs_, true);
+        readMeasurement(QStringLiteral("groundSpeed"), groundSpeed_, groundSpeedMs_, true);
+        readMeasurement(QStringLiteral("ny"), last_.ny, loadFactorMs_, false);
         const QJsonValue gear = position.value(QStringLiteral("gear"));
         if (gear.isBool())
             controls_.gear = gear.toBool() ? 1.0f : 0.0f;

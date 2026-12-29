@@ -72,6 +72,11 @@
           </property>
          </widget>
         </item>
+        <item row="4" column="1">
+         <widget class="QPushButton" name="pushButtonGlobe">
+          <property name="text"><string>Глобус</string></property>
+         </widget>
+        </item>
         <item row="5" column="1">
          <widget class="QPushButton" name="pushButtonFlightDisplay">
           <property name="text"><string>Пилотажный экран</string></property>

@@ -34,12 +34,17 @@ public:
     bool hasPitch(qint64 nowMs) const {return pitchMs_ >= 0 && nowMs - pitchMs_ < timeoutMs;}
     bool hasRoll(qint64 nowMs) const {return rollMs_ >= 0 && nowMs - rollMs_ < timeoutMs;}
     bool hasSpeed(qint64 nowMs) const {return speedMs_ >= 0 && nowMs - speedMs_ < timeoutMs;}
+    bool hasGroundSpeed(qint64 nowMs) const {return groundSpeedMs_ >= 0 && nowMs - groundSpeedMs_ < timeoutMs;}
+    bool hasLoadFactor(qint64 nowMs) const {return loadFactorMs_ >= 0 && nowMs - loadFactorMs_ < timeoutMs;}
+    double groundSpeed() const {return groundSpeed_;}
     bool hasPropellerRpm(qint64 nowMs) const {return rpmMs_ >= 0 && nowMs - rpmMs_ < timeoutMs;}
 
 private:
     QUdpSocket socket_;
     qint64 lastPositionMs_ = -1;
     qint64 headingMs_ = -1, pitchMs_ = -1, rollMs_ = -1, speedMs_ = -1, rpmMs_ = -1;
+    qint64 groundSpeedMs_ = -1, loadFactorMs_ = -1;
+    double groundSpeed_ = 0.0;
     TSendVehicleVisSimple last_{};
     AircraftControls controls_;
 };

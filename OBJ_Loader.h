@@ -47,9 +47,8 @@ namespace objl
 
 	struct Material
 	{
-		Material()
+		Material() : Ka(0.2f), Kd(0.65f), Ks(0.0f)
 		{
-			name;
 			Ns = 0.0f;
 			Ni = 0.0f;
 			d = 0.0f;
@@ -179,10 +178,10 @@ namespace objl
 		// Get tail of string after first token and possibly following spaces
 		inline std::string tail(const std::string &in)
 		{
-			size_t token_start = in.find_first_not_of(" \t");
-			size_t space_start = in.find_first_of(" \t", token_start);
-			size_t tail_start = in.find_first_not_of(" \t", space_start);
-			size_t tail_end = in.find_last_not_of(" \t");
+			size_t token_start = in.find_first_not_of(" \t\r");
+			size_t space_start = in.find_first_of(" \t\r", token_start);
+			size_t tail_start = in.find_first_not_of(" \t\r", space_start);
+			size_t tail_end = in.find_last_not_of(" \t\r");
 			if (tail_start != std::string::npos && tail_end != std::string::npos)
 			{
 				return in.substr(tail_start, tail_end - tail_start + 1);
@@ -199,8 +198,8 @@ namespace objl
 		{
 			if (!in.empty())
 			{
-				size_t token_start = in.find_first_not_of(" \t");
-				size_t token_end = in.find_first_of(" \t", token_start);
+				size_t token_start = in.find_first_not_of(" \t\r");
+				size_t token_end = in.find_first_of(" \t\r", token_start);
 				if (token_start != std::string::npos && token_end != std::string::npos)
 				{
 					return in.substr(token_start, token_end - token_start);
@@ -263,6 +262,7 @@ namespace objl
 			LoadedMeshes.clear();
 			LoadedVertices.clear();
 			LoadedIndices.clear();
+			LoadedMaterials.clear();
 
             std::vector<glm::vec3> Positions;
             std::vector<glm::vec2> TCoords;
@@ -272,6 +272,7 @@ namespace objl
 			std::vector<unsigned int> Indices;
 
 			std::vector<std::string> MeshMatNames;
+			std::string materialName;
 
 			bool listening = false;
 			std::string meshname;
@@ -303,7 +304,7 @@ namespace objl
 				#endif
 
 				// Generate a Mesh Object or Prepare for an object to be created
-                if (firstToken(curline) == "o" || firstToken(curline) == "g" || curline[0] == 'g')
+				if (firstToken(curline) == "o" || firstToken(curline) == "g")
 				{
 					if (!listening)
 					{
@@ -330,6 +331,7 @@ namespace objl
 
 							// Insert Mesh
 							LoadedMeshes.push_back(tempMesh);
+							MeshMatNames.push_back(materialName);
 
 							// Cleanup
 							Vertices.clear();
@@ -426,8 +428,6 @@ namespace objl
 				// Get Mesh Material Name
                 if (firstToken(curline) == "usemtl")
 				{
-                    MeshMatNames.push_back(tail(curline));
-
 					// Create new Mesh, if Material changes within a group
 					if (!Indices.empty() && !Vertices.empty())
 					{
@@ -446,11 +446,13 @@ namespace objl
 
 						// Insert Mesh
 						LoadedMeshes.push_back(tempMesh);
+						MeshMatNames.push_back(materialName);
 
 						// Cleanup
 						Vertices.clear();
 						Indices.clear();
 					}
+					materialName = tail(curline);
 
 					#ifdef OBJL_CONSOLE_OUTPUT
 					outputIndicator = 0;
@@ -501,6 +503,7 @@ namespace objl
 
 				// Insert Mesh
 				LoadedMeshes.push_back(tempMesh);
+				MeshMatNames.push_back(materialName);
 			}
 
 			file.close();
@@ -554,7 +557,7 @@ namespace objl
 			Vertex vVert;
             split(tail(icurline), sface, " ");
 
-			bool noNormal = false;
+			std::vector<std::size_t> missingNormal;
 
 			// For every given vertex do this
 			for (int i = 0; i < int(sface.size()); i++)
@@ -601,7 +604,7 @@ namespace objl
 				{
                     vVert.Position = getElement(iPositions, svert[0]);
                     vVert.TextureCoordinate = glm::vec2(0, 0);
-					noNormal = true;
+					missingNormal.push_back(oVerts.size());
 					oVerts.push_back(vVert);
 					break;
 				}
@@ -609,7 +612,7 @@ namespace objl
 				{
                     vVert.Position = getElement(iPositions, svert[0]);
                     vVert.TextureCoordinate = getElement(iTCoords, svert[1]);
-					noNormal = true;
+					missingNormal.push_back(oVerts.size());
 					oVerts.push_back(vVert);
 					break;
 				}
@@ -639,17 +642,13 @@ namespace objl
 			// take care of missing normals
 			// these may not be truly acurate but it is the 
 			// best they get for not compiling a mesh with normals	
-			if (noNormal)
+			if (!missingNormal.empty() && oVerts.size() >= 3)
 			{
-                glm::vec3 A = oVerts[0].Position - oVerts[1].Position;
-                glm::vec3 B = oVerts[2].Position - oVerts[1].Position;
-
-                glm::vec3 normal = glm::cross(A, B);
-
-				for (int i = 0; i < int(oVerts.size()); i++)
-				{
-					oVerts[i].Normal = normal;
-				}
+                const glm::vec3 a = oVerts[1].Position - oVerts[0].Position;
+                const glm::vec3 b = oVerts[2].Position - oVerts[0].Position;
+                const glm::vec3 normal = glm::cross(a, b);
+                for (const auto index : missingNormal)
+                    oVerts[index].Normal = normal;
 			}
 		}
 
@@ -826,7 +825,7 @@ namespace objl
 		bool LoadMaterials(std::string path)
 		{
 			// If the file is not a material file return false
-			if (path.substr(path.size() - 4, path.size()) != ".mtl")
+			if (path.size() < 4 || path.substr(path.size() - 4) != ".mtl")
 				return false;
 
 			std::ifstream file(path);

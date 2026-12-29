@@ -28,6 +28,8 @@
 #include "formsettings.h"
 #include "TemplateNASP.hpp"
 #include "glm/gtx/projection.hpp"
+
+class FullereneGlobe;
 //! струтура описывающая траекторию
 typedef struct _TTrajectory
 {
@@ -174,6 +176,12 @@ public:
     //! отрисовка узлов
     //void renderNode(Lib3dsFile *,Lib3dsNode *node);
 protected :
+    void paintGL() override;
+    void resizeEvent(QResizeEvent *event) override;
+    void wheelEvent(QWheelEvent *event) override;
+    void mousePressEvent(QMouseEvent *event) override;
+    void mouseMoveEvent(QMouseEvent *event) override;
+    void mouseReleaseEvent(QMouseEvent *event) override;
     virtual void draw();
     virtual void animate();
     virtual void init();
@@ -303,12 +311,23 @@ private:
     View3DSky skyView;
     bool astronomicalSky = false;
     QDateTime fixedSkyTime;
+    bool draggingSkyTime = false;
+    int skyTimeDragX = 0;
+    void shiftSkyTime(int pixels);
     void updateObservation();
     //! индикатор на лобовом стекле
     View3DHud hud;
     FlightDisplay *flightDisplay = nullptr;
     void toggleFlightDisplay();
     void updateFlightDisplay();
+    FlightDisplayData flightDisplayData() const;
+    FullereneGlobe *globe = nullptr;
+    bool globeNeedsTiles = true;
+    void showGlobe();
+    void restoreLocalView();
+    void updateGlobePosition(bool center = false);
+    void refreshGlobeTiles();
+    void zoomFollowCamera(float factor);
     //! подгрузка рельефа вокруг камеры по ходу полета
     TerrainStreamer *streamer;
     //! признак подгрузки рельефа (вместо карты из файла)

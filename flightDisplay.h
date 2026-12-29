@@ -13,6 +13,10 @@ struct FlightDisplayData
     double heading = std::numeric_limits<double>::quiet_NaN();   // degrees, clockwise from north
     double altitude = std::numeric_limits<double>::quiet_NaN();  // metres
     double speed = std::numeric_limits<double>::quiet_NaN();     // metres per second
+    double latitude = std::numeric_limits<double>::quiet_NaN();
+    double longitude = std::numeric_limits<double>::quiet_NaN();
+    double loadFactor = std::numeric_limits<double>::quiet_NaN();
+    bool groundSpeed = false;
 };
 
 class FlightDisplay final : public QWidget

@@ -108,6 +108,7 @@ FormSettings::FormSettings(QWidget *parent) :
             emit buildingFileSelected(file);
     });
     connect(ui->pushButtonFlightDisplay, &QPushButton::clicked, this, &FormSettings::flightDisplayRequested);
+    connect(ui->pushButtonGlobe, &QPushButton::clicked, this, &FormSettings::globeRequested);
     updateSky();
 
     ui->spinPropellerRpm->setMaximum(AircraftControls::maxPropellerRpm);
@@ -135,10 +136,16 @@ FormSettings::FormSettings(QWidget *parent) :
 
 void FormSettings::showAstronomicalTime(const QDateTime &time)
 {
+    const QSignalBlocker stars(ui->checkBoxStars);
+    const QSignalBlocker fixed(ui->checkBoxFixedSkyTime);
+    const QSignalBlocker editor(ui->dateTimeSky);
     ui->checkBoxStars->setChecked(true);
+    ui->checkBoxFixedSkyTime->setEnabled(true);
     ui->checkBoxFixedSkyTime->setChecked(time.isValid());
+    ui->dateTimeSky->setEnabled(time.isValid());
     if (time.isValid())
         ui->dateTimeSky->setDateTime(time.toUTC());
+    emit astronomicalSky(true, time.isValid() ? ui->dateTimeSky->dateTime() : QDateTime());
 }
 
 void FormSettings::setTerrainSource(bool offline, const QString &settingsFile, const QString &directory)

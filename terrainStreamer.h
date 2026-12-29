@@ -42,6 +42,13 @@ public:
     void setLocalTiles(const VisualVarTiles &source, bool offline, const QString &elevationDirectory);
     QString imagerySource() const;
     QString loadingStatus() const {return lastStatus;}
+    struct OverviewTile {
+        QImage image;
+        QString url;
+        QString cachePath;
+    };
+    OverviewTile overviewTile(int zoom, int x, int y, bool satellite) const;
+    bool isOffline() const {return offlineTiles;}
 
     //! адрес тайлов высот и снимков: {z}, {x}, {y} заменяются номерами тайла
     QString urlTemplate;

@@ -10,6 +10,7 @@ TEMPLATE = app
 CONFIG += qt opengl thread rtti console c++17
 #CONFIG +=build_all
 QT += xml opengl widgets gui network concurrent
+RESOURCES += globeAssets.qrc
 
 
 # Каталог с библиотеками для Windows (QGLViewer2.lib/QGLViewerd2.lib)
@@ -66,6 +67,9 @@ SOURCES += main.cpp\
     view3DSky.cpp \
     view3DHud.cpp \
     flightDisplay.cpp \
+    fullereneGrid.cpp \
+    fullereneGlobe.cpp \
+    satelliteOrbits.cpp \
     buildingMap.cpp \
     terrainDownloader.cpp \
     terrainStreamer.cpp \
@@ -85,6 +89,9 @@ OBJ_Loader.h \
     brightstarcatalog.inc \
     view3DHud.h \
     flightDisplay.h \
+    fullereneGrid.h \
+    fullereneGlobe.h \
+    satelliteOrbits.h \
     buildingMap.h \
     terrainDownloader.h \
     terrainStreamer.h \

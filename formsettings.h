@@ -29,6 +29,7 @@ signals:
     void buildingsVisible(bool visible);
     void buildingFileSelected(const QString &path);
     void flightDisplayRequested();
+    void globeRequested();
     void aircraftPreviewChanged(bool manual, const AircraftControls &controls);
     void navigationLights(bool enabled);
     void vertical(bool);

@@ -205,9 +205,11 @@ void VisUDP::updateFlightObj(const TSendVehicleVisSimple &solid, qint64 nowMs)
     if(index >= 0)
     {
         TObjSample &smp = samples[index];
-        smp.prev    = smp.last;
-        smp.tPrev   = smp.tLast;
-        smp.hasPrev = true;
+        if (nowMs > smp.tLast) {
+            smp.prev    = smp.last;
+            smp.tPrev   = smp.tLast;
+            smp.hasPrev = true;
+        }
         smp.last    = solid;
         smp.tLast   = nowMs;
         flightObjects[index] = solid;
@@ -237,12 +239,20 @@ static double lerpAngle(double a, double b, double t)
 
 void VisUDP::updateDisplay(qint64 nowMs)
 {
-    if(samples.size() != flightObjects.size())
+    if (samples.isEmpty() || samples.size() != flightObjects.size())
         return;
+    const TSendVehicleVisSimple &origin = samples.first().last;
+    const auto mapPosition = [&](const TSendVehicleVisSimple &sample, double &x, double &z) {
+        x = sample.cg_x;
+        z = sample.cg_z;
+        if (sample.lam_geo != 0.0 || sample.fi_geo != 0.0)
+            convertSphereToDekart(origin.lam0_geo, origin.fi0_geo, sample.lam_geo, sample.fi_geo, x, z);
+    };
     for(int i = 0; i < samples.size(); i++)
     {
         const TObjSample &smp = samples[i];
         TSendVehicleVisSimple v = smp.last;
+        mapPosition(smp.last, v.cg_x, v.cg_z);
         if(smoothing && smp.hasPrev && smp.tLast > smp.tPrev)
         {
             const double interval = (smp.tLast - smp.tPrev) * 0.001;
@@ -259,14 +269,16 @@ void VisUDP::updateDisplay(qint64 nowMs)
             if(vg2 > 1e-6)
             {
                 // передана скорость в земной СК - экстраполяция без запаздывания
-                v.cg_x = smp.last.cg_x + smp.last.vg_x * since;
-                v.cg_y = smp.last.cg_y + smp.last.vg_y * since;
-                v.cg_z = smp.last.cg_z + smp.last.vg_z * since;
+                v.cg_x += smp.last.vg_x * since;
+                v.cg_y += smp.last.vg_y * since;
+                v.cg_z += smp.last.vg_z * since;
             }else
             {
-                v.cg_x = smp.prev.cg_x + (smp.last.cg_x - smp.prev.cg_x) * t;
-                v.cg_y = smp.prev.cg_y + (smp.last.cg_y - smp.prev.cg_y) * t;
-                v.cg_z = smp.prev.cg_z + (smp.last.cg_z - smp.prev.cg_z) * t;
+                double previousX, previousZ;
+                mapPosition(smp.prev, previousX, previousZ);
+                v.cg_x = previousX + (v.cg_x - previousX) * t;
+                v.cg_y = smp.prev.cg_y + (v.cg_y - smp.prev.cg_y) * t;
+                v.cg_z = previousZ + (v.cg_z - previousZ) * t;
             }
         }
         flightObjects[i] = v;
