@@ -24,6 +24,14 @@
 
 
 using namespace qglviewer;
+
+static Vec terrainCoordinates(const Vec &position, double rotation, double offsetX, double offsetZ)
+{
+    const double angle = -rotation * M_PI / 180.0;
+    return Vec(position.x * cos(angle) + position.z * sin(angle) - offsetX,
+               position.y,
+               -position.x * sin(angle) + position.z * cos(angle) - offsetZ);
+}
 #define SIZE_GRID 100
 #define MAX_Y 20000.0
 //#define PERIOD_ANIMATION 50
@@ -178,9 +186,9 @@ bool view3DArea::startNpuTelemetry()
     return true;
 }
 
-void view3DArea::setLocalTileSettings(const QString &settingsFile, bool offline)
+void view3DArea::setLocalTileSettings(const QString &settingsFile, bool offline, const QString &elevationDirectory)
 {
-    streamer->setLocalTiles(VisualVarTiles(settingsFile), offline);
+    streamer->setLocalTiles(VisualVarTiles(settingsFile), offline, elevationDirectory);
 }
 
 void view3DArea::receiveNpuPosition(qint64 nowMs)
@@ -1349,6 +1357,17 @@ void view3DArea::drawStateLine()
         const auto status = npuTelemetry.isCurrent(sceneClock.elapsed()) ? tr("ВПНП · данные актуальны") :
                             npuTelemetry.hasPosition() ? tr("ВПНП · данные потеряны") : tr("ВПНП · ожидание координат от НПУ");
         drawText(12, 24, status);
+        if (terra && terrainStreaming && cameraToThisObj &&
+            cameraToThisObj->id == NpuTelemetry::aircraftId &&
+            npuTelemetry.isCurrent(sceneClock.elapsed())) {
+            const Vec position = terrainCoordinates(Vec(cameraToThisObj->cg_x, cameraToThisObj->cg_y,
+                                                        cameraToThisObj->cg_z), rotMap, offsetMapX, offsetMapZ);
+            double elevation = 0.0;
+            const QString ground = streamer->groundHeight(position.x, position.z, elevation)
+                ? tr("Рельеф %1 м · Над рельефом %2 м").arg(qRound(elevation)).arg(qRound(position.y - elevation))
+                : tr("Рельеф: нет данных о высоте");
+            drawText(12, 44, ground);
+        }
     }
     // подпись источника спутниковых снимков (условие лицензии)
     if(terra == true && ((terrainStreaming && streamer->hasImagery()) ||
@@ -1426,17 +1445,14 @@ void view3DArea::drawTerra()
     {
         // подгрузка рельефа вокруг камеры: точка фокуса в координатах карты
         // (обратное преобразование к повороту и смещению карты)
-        const Vec cp = camera()->position();
-        const double a = -rotMap * M_PI / 180.0;
-        const double lx =  cp.x * cos(a) + cp.z * sin(a) - offsetMapX;
-        const double lz = -cp.x * sin(a) + cp.z * cos(a) - offsetMapZ;
-        streamer->update(lx, lz);
+        const Vec focus = terrainCoordinates(camera()->position(), rotMap, offsetMapX, offsetMapZ);
+        streamer->update(focus.x, focus.z);
         streamer->draw();
         // земля за подгруженной областью
         const bool isWater = streamer->waterFraction() > 0.5f;
         terrainColor(isWater ? 0.0f : 150.0f, 1.0f, outerGroundColor);
         // Keep the background plane below the rendered tiles, including sea level.
-        outerGroundHeight = streamer->minHeight() - 50.0f;
+        outerGroundHeight = -50.0f;
     }else
     {
         // рельеф не меняется между кадрами - формируем список отображения

@@ -13,6 +13,7 @@ int main(int argc, char *argv[])
     view3DArea view;
     auto *area3D = &view;
     QString settingsFile;
+    QString elevationDirectory;
     bool offlineTiles = false;
     bool npu = false;
     // аргументы: [файл с траекторией] [--terrain широта,долгота[,размер_км]]
@@ -47,11 +48,22 @@ int main(int argc, char *argv[])
             settingsFile = QFileInfo(QString::fromLocal8Bit(argv[++i])).absoluteFilePath();
         }else if (arg == QStringLiteral("--offline-tiles")) {
             offlineTiles = true;
+        }else if (arg == QStringLiteral("--terrain-cache")) {
+            if (i + 1 >= argc) {
+                qCritical("--terrain-cache requires the Terrarium tiles directory");
+                return 2;
+            }
+            const QFileInfo directory(QString::fromLocal8Bit(argv[++i]));
+            if (!directory.isDir() || !directory.isReadable()) {
+                qCritical("Cannot read Terrarium tiles directory: %s", qPrintable(directory.filePath()));
+                return 2;
+            }
+            elevationDirectory = directory.absoluteFilePath();
         }else
             area3D->loadTXTFile(arg);
     }
 
-    area3D->setLocalTileSettings(settingsFile, offlineTiles);
+    area3D->setLocalTileSettings(settingsFile, offlineTiles, elevationDirectory);
     if (npu && !area3D->startNpuTelemetry())
         return 1;
     area3D->show();

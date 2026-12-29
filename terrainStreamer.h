@@ -39,7 +39,7 @@ public:
     //! наложение спутниковых снимков
     void setImagery(bool value);
     bool imagery() const {return imageryEnabled;}
-    void setLocalTiles(const VisualVarTiles &source, bool offline);
+    void setLocalTiles(const VisualVarTiles &source, bool offline, const QString &elevationDirectory);
     QString imagerySource() const;
 
     //! адрес тайлов высот и снимков: {z}, {x}, {y} заменяются номерами тайла
@@ -50,8 +50,8 @@ public:
     //! каталог кэша тайлов
     QString cacheDir;
 
-    //! минимальная высота загруженных тайлов, м
-    float minHeight() const {return minH;}
+    //! высота отрисованной поверхности в координатах карты, м
+    bool groundHeight(double x, double z, double &height) const;
     //! доля воды среди загруженных точек дальнего уровня
     float waterFraction() const;
     //! кол-во загруженных и ожидаемых тайлов
@@ -74,14 +74,15 @@ private:
         //! вершины: позиция, нормаль, цвет (9 float на вершину), сетка g x g
         QVector<float> vertices;
         int g;
+        int elevationZoom = -1;
         //! списки отображения: окрашенный по высоте и со снимком
         //! (ближний уровень - один блок, дальний - 4x4 блока)
         QVector<GLuint> listColor;
         QVector<GLuint> listTex;
         //! снимок: осталось загрузить частей (-1 - не запрашивался), изображение, текстура
         int imagePending;
-        bool imageFailed;
         bool hasImagePart;
+        bool opaqueImage;
         QImage image;
         GLuint texture;
         int water, count;
@@ -107,13 +108,16 @@ private:
     QString tilePath(int zoom, int x, int y) const;
     QString imagePath(int zoom, int x, int y) const;
     QString makeUrl(const QString &tmpl, int zoom, int x, int y) const;
+    QImage localElevation(int zoom, int x, int y) const;
+    void useElevation(TTile &tile, const QImage &image, int zoom);
+    void useCachedParent(TTile &tile, int zoom);
     //! обновление набора тайлов одного уровня
     void updateLevel(int levelIndex, double lat, double lon);
     //! запуск загрузки следующих тайлов из очереди
     void pump();
     void startRequest(const TRequest &r);
     //! построение сетки тайла из изображения высот
-    void buildTile(TTile &tile, const QImage &image);
+    void buildTile(TTile &tile, const QImage &image, int sourceZoom = -1);
     //! часть снимка готова
     void imagePart(TTile &tile, int part, const QImage &image);
     //! компиляция блока сетки [i0;i1] x [j0;j1]
@@ -132,10 +136,11 @@ private:
     QVector<GLuint> deadLists;
     QVector<GLuint> deadTextures;
     int inFlight;
+    bool preferImagery = false;
     double lat0, lon0;
-    float minH;
     bool imageryEnabled;
     bool offlineTiles = false;
+    QString elevationDirectory;
     VisualVarTiles visualVarTiles;
     quint64 nextTileSerial = 0;
 };

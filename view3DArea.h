@@ -156,7 +156,7 @@ public:
         setTerrainStreaming(true, lat, lon);
     }
     bool startNpuTelemetry();
-    void setLocalTileSettings(const QString &settingsFile, bool offline);
+    void setLocalTileSettings(const QString &settingsFile, bool offline, const QString &elevationDirectory);
     //! статус загрузки модели из файла
     void statusLoad(bool);
     //! поиск времени на интервале
