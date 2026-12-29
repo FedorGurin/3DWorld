@@ -10,7 +10,7 @@ TEMPLATE = app
 CONFIG += qt opengl thread rtti console c++17
 #CONFIG +=build_all
 QT += xml opengl widgets gui network concurrent
-RESOURCES += globeAssets.qrc
+RESOURCES += globeAssets.qrc aircraftAssets.qrc
 
 
 # Каталог с библиотеками для Windows (QGLViewer2.lib/QGLViewerd2.lib)
@@ -90,6 +90,7 @@ OBJ_Loader.h \
     view3DHud.h \
     flightDisplay.h \
     fullereneGrid.h \
+    fractalHeight.h \
     fullereneGlobe.h \
     satelliteOrbits.h \
     buildingMap.h \

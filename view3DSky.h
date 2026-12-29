@@ -4,6 +4,7 @@
 #include <QtGui/qopengl.h>
 #include <QtGlobal>
 #include <glm/glm.hpp>
+#include "fullereneGrid.h"
 
 //! отрисовка неба: градиентный купол, солнце и слой облаков
 class View3DSky
@@ -14,9 +15,10 @@ public:
     //! создание текстуры облаков (вызывается при наличии контекста OpenGL)
     void init();
     //! отрисовка купола неба и солнца вокруг камеры (до остальной сцены)
-    void drawDome(const glm::vec3 &cameraPos, float radius);
+    void drawDome(const qglviewer::Vec &cameraPos, float radius, const FullereneGrid::Projection &projection);
     //! отрисовка слоя облаков (после непрозрачных объектов сцены)
-    void drawClouds(const glm::vec3 &cameraPos, float radius, double time);
+    void drawClouds(const qglviewer::Vec &cameraPos, float radius, double time,
+                    const FullereneGrid::Projection &projection);
     //! цвет неба в направлении с заданным синусом угла места
     glm::vec3 skyColor(float sinElevation, float altitude, float sunward = 0.0f) const;
     //! направление на солнце в земной СК (единичный вектор)

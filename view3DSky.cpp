@@ -1,4 +1,5 @@
 #include "view3DSky.h"
+#include "QGLViewer/quaternion.h"
 
 #include <math.h>
 #include <vector>
@@ -217,7 +218,7 @@ glm::vec3 View3DSky::skyColor(float sinElevation, float altitude, float sunward)
     return mixColor(base, sunset, glow);
 }
 
-void View3DSky::drawDome(const glm::vec3 &cameraPos, float radius)
+void View3DSky::drawDome(const qglviewer::Vec &cameraPos, float radius, const FullereneGrid::Projection &projection)
 {
     const int slices = 48;
     const int stacks = 24;
@@ -235,7 +236,14 @@ void View3DSky::drawDome(const glm::vec3 &cameraPos, float radius)
     glShadeModel(GL_SMOOTH);
 
     glPushMatrix();
-    glTranslatef(cameraPos.x, cameraPos.y, cameraPos.z);
+    const auto chart = projection.unproject(cameraPos);
+    const float altitude = chart.y;
+    qglviewer::Quaternion basis;
+    basis.setFromRotatedBasis(projection.rotate(chart.x, chart.z, {1, 0, 0}),
+                              projection.rotate(chart.x, chart.z, {0, 1, 0}),
+                              projection.rotate(chart.x, chart.z, {0, 0, 1}));
+    glTranslated(cameraPos.x, cameraPos.y, cameraPos.z);
+    glMultMatrixd(basis.matrix());
 
     for(int i = 0; i < stacks; i++)
     {
@@ -249,8 +257,8 @@ void View3DSky::drawDome(const glm::vec3 &cameraPos, float radius)
             float az = 2.0f * float(M_PI) * j / slices;
             const float ca = cosf(az), sa = sinf(az);
             const float sunward = ca * sunDir.x + sa * sunDir.z;
-            const glm::vec3 c0 = skyColor(sin0, cameraPos.y, sunward);
-            const glm::vec3 c1 = skyColor(sin1, cameraPos.y, sunward);
+            const glm::vec3 c0 = skyColor(sin0, altitude, sunward);
+            const glm::vec3 c1 = skyColor(sin1, altitude, sunward);
             glColor3f(c1.r, c1.g, c1.b);
             glVertex3f(radius * cos1 * ca, radius * sin1, radius * cos1 * sa);
             glColor3f(c0.r, c0.g, c0.b);
@@ -259,7 +267,7 @@ void View3DSky::drawDome(const glm::vec3 &cameraPos, float radius)
         glEnd();
     }
     // закрываем низ купола цветом дымки
-    glm::vec3 cb = skyColor(-1.0f, cameraPos.y);
+    glm::vec3 cb = skyColor(-1.0f, altitude);
     glBegin(GL_TRIANGLE_FAN);
     glColor3f(cb.r, cb.g, cb.b);
     glVertex3f(0.0f, -radius, 0.0f);
@@ -335,13 +343,15 @@ void View3DSky::drawSun(float radius) const
 
 }
 
-void View3DSky::drawClouds(const glm::vec3 &cameraPos, float radius, double time)
+void View3DSky::drawClouds(const qglviewer::Vec &sceneCamera, float radius, double time,
+                          const FullereneGrid::Projection &projection)
 {
     if(clouds == false || cloudTexture == 0)
         return;
 
     const int rings  = 20;
     const int slices = 48;
+    const auto cameraPos = projection.unproject(sceneCamera);
     // смещение текстуры ветром (по модулю размера плитки, чтобы не терять точность)
     const float windX = fmodf(float(time) * CLOUD_WIND_X, CLOUD_TILE);
     const float windZ = fmodf(float(time) * CLOUD_WIND_Z, CLOUD_TILE);
@@ -379,10 +389,12 @@ void View3DSky::drawClouds(const glm::vec3 &cameraPos, float radius, double time
             const float cloudLight = 0.12f + 0.88f * daylightFactor;
             glColor4f(cloudLight, cloudLight, cloudLight, a0);
             glTexCoord2f((x0 - baseX + windX) / CLOUD_TILE, (z0 - baseZ + windZ) / CLOUD_TILE);
-            glVertex3f(x0, cloudHeight, z0);
+            const auto inner = projection.project({x0, cloudHeight, z0});
+            glVertex3d(inner.x, inner.y, inner.z);
             glColor4f(cloudLight, cloudLight, cloudLight, a1);
             glTexCoord2f((x1 - baseX + windX) / CLOUD_TILE, (z1 - baseZ + windZ) / CLOUD_TILE);
-            glVertex3f(x1, cloudHeight, z1);
+            const auto outer = projection.project({x1, cloudHeight, z1});
+            glVertex3d(outer.x, outer.y, outer.z);
         }
         glEnd();
     }

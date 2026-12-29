@@ -54,6 +54,8 @@ int main(int argc, char *argv[])
             if (time.timeSpec() == Qt::LocalTime)
                 time.setTimeSpec(Qt::UTC);
             area3D->showAstronomicalTime(time);
+        }else if (arg == QStringLiteral("--aircraft-demo")) {
+            area3D->loadTXTFile(QStringLiteral(":/aircraft/demo.txt"));
         }else if (arg == QStringLiteral("--npu")) {
             npu = true;
         }else if (arg == QStringLiteral("--visualvar-settings")) {

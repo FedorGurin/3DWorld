@@ -35,9 +35,10 @@ typedef struct _TTrajectory
 {
     //! координаты точек: x, y, z подряд (для отрисовки массивом вершин)
     QVector<float> xyz;
+    QVector<float> projected;
     //! кол-во точек
     int size() const {return xyz.size() / 3;}
-    void clear() {xyz.clear();}
+    void clear() {xyz.clear(); projected.clear();}
 }TTrajectory;
 
 //! структура описывающая строку с данными
@@ -65,6 +66,7 @@ typedef struct
 {
     //! код объекта
     int code;
+    QString name;
     //! загрузка файла с объектом
     objl::Loader file;
     //! списки отображения OpenGL с непрозрачной и прозрачной геометрией
@@ -159,7 +161,6 @@ public:
     void showAstronomicalTime(const QDateTime &time) {setting->showAstronomicalTime(time);}
     void setLocalTileSettings(const QString &settingsFile, bool offline, const QString &elevationDirectory);
     //! статус загрузки модели из файла
-    void statusLoad(bool);
     //! поиск времени на интервале
     int searchTimeInterval(double time);
     //! расчет результирующей матрицы поворота
@@ -309,6 +310,7 @@ private:
     View3DTerrain *terrain;
     //! небо: купол, солнце, облака
     View3DSky skyView;
+    qglviewer::Vec sceneSun;
     bool astronomicalSky = false;
     QDateTime fixedSkyTime;
     bool draggingSkyTime = false;
@@ -324,12 +326,17 @@ private:
     FullereneGlobe *globe = nullptr;
     bool globeNeedsTiles = true;
     void showGlobe();
+    void openGlobe(bool fromRegionalZoom);
     void restoreLocalView();
     void updateGlobePosition(bool center = false);
     void refreshGlobeTiles();
     void zoomFollowCamera(float factor);
     //! подгрузка рельефа вокруг камеры по ходу полета
     TerrainStreamer *streamer;
+    FullereneGrid::Projection worldProjection;
+    void updateWorldProjection();
+    void emitProjected(const qglviewer::Vec &chart) const;
+    void mapPlacementChanged();
     //! признак подгрузки рельефа (вместо карты из файла)
     bool terrainStreaming;
     bool offlineTerrain = false;
@@ -346,6 +353,7 @@ private:
     void drawBuildings();
     //! текстура снимка карты из файла (0 - нет) и номер карты, для которой она создана
     GLuint terrainTexture;
+    GLuint overviewTexture = 0;
     //! список отображения рельефа с текстурными координатами снимка
     GLuint terrainListTex;
     int terrainTextureVersion;

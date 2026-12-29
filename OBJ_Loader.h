@@ -13,6 +13,7 @@
 
 // fStream - STD File I/O Library
 #include <fstream>
+#include <functional>
 
 // Math.h - STD math Library
 #include <math.h>
@@ -250,15 +251,32 @@ namespace objl
 		bool LoadFile(std::string Path)
 		{
 			// If the file is not an .obj file return false
-			if (Path.substr(Path.size() - 4, 4) != ".obj")
+			if (Path.size() < 4 || Path.substr(Path.size() - 4) != ".obj")
 				return false;
-
 
 			std::ifstream file(Path);
+			const auto separator = Path.find_last_of("/\\");
+			const std::string folder = separator == std::string::npos ? std::string() : Path.substr(0, separator + 1);
+			return loadGeometry(file, [&](const std::string &name) {
+				std::ifstream materials(folder + name);
+				if (materials)
+					loadMaterials(materials);
+			});
+		}
 
-			if (!file.is_open())
+		bool LoadEmbedded(std::istream &geometry, std::istream &materials)
+		{
+			return loadGeometry(geometry, [&](const std::string &) {
+				if (materials)
+					loadMaterials(materials);
+			});
+		}
+
+	private:
+		bool loadGeometry(std::istream &file, const std::function<void(const std::string &)> &openMaterials)
+		{
+			if (!file)
 				return false;
-
 			LoadedMeshes.clear();
 			LoadedVertices.clear();
 			LoadedIndices.clear();
@@ -461,31 +479,7 @@ namespace objl
 				// Load Materials
                 if (firstToken(curline) == "mtllib")
 				{
-					// Generate LoadedMaterial
-
-					// Generate a path to the material file
-					std::vector<std::string> temp;
-                    split(Path, temp, "/");
-
-					std::string pathtomat = "";
-
-					if (temp.size() != 1)
-					{
-						for (int i = 0; i < temp.size() - 1; i++)
-						{
-							pathtomat += temp[i] + "/";
-						}
-					}
-
-
-                    pathtomat += tail(curline);
-
-					#ifdef OBJL_CONSOLE_OUTPUT
-					std::cout << std::endl << "- find materials in: " << pathtomat << std::endl;
-					#endif
-
-					// Load Materials
-					LoadMaterials(pathtomat);
+					openMaterials(tail(curline));
 				}
 			}
 
@@ -505,8 +499,6 @@ namespace objl
 				LoadedMeshes.push_back(tempMesh);
 				MeshMatNames.push_back(materialName);
 			}
-
-			file.close();
 
 			// Set Materials for each Mesh
 			for (int i = 0; i < MeshMatNames.size(); i++)
@@ -535,6 +527,7 @@ namespace objl
 			}
 		}
 
+	public:
 		// Loaded Mesh Objects
 		std::vector<Mesh> LoadedMeshes;
 		// Loaded Vertex Objects
@@ -821,19 +814,9 @@ namespace objl
 			}
 		}
 
-		// Load Materials from .mtl file
-		bool LoadMaterials(std::string path)
+		// Read a Wavefront material library.
+		bool loadMaterials(std::istream &file)
 		{
-			// If the file is not a material file return false
-			if (path.size() < 4 || path.substr(path.size() - 4) != ".mtl")
-				return false;
-
-			std::ifstream file(path);
-
-			// If the file is not found return false
-			if (!file.is_open())
-				return false;
-
 			Material tempMaterial;
 
 			bool listening = false;

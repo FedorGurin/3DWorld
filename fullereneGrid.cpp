@@ -7,6 +7,17 @@
 namespace FullereneGrid {
 namespace {
 
+struct Basis {
+    qglviewer::Vec north, up, east;
+};
+
+Basis basis(double latitude, double longitude)
+{
+    const double slat = std::sin(latitude), clat = std::cos(latitude);
+    const double slon = std::sin(longitude), clon = std::cos(longitude);
+    return {{-slat * clon, -slat * slon, clat}, {clat * clon, clat * slon, slat}, {-slon, clon, 0.0}};
+}
+
 // The seed and face order are from fractal/fullerene-cpp at bf04cf4.
 Mesh dodecahedron()
 {
@@ -81,9 +92,57 @@ Mesh build(int level)
 
 QVector3D direction(double latitude, double longitude)
 {
-    const double lat = qDegreesToRadians(latitude);
+    const auto p = basis(qDegreesToRadians(latitude), qDegreesToRadians(longitude)).up;
+    return {float(p.x), float(p.y), float(p.z)};
+}
+
+bool Projection::setOrigin(double latitude, double longitude)
+{
+    const double lat = qDegreesToRadians(qBound(-89.999, latitude, 89.999));
     const double lon = qDegreesToRadians(longitude);
-    return QVector3D(std::cos(lat) * std::cos(lon), std::cos(lat) * std::sin(lon), std::sin(lat));
+    if (lat == latitude_ && lon == longitude_)
+        return false;
+    latitude_ = lat;
+    longitude_ = lon;
+    sinLatitude_ = std::sin(lat);
+    cosLatitude_ = std::cos(lat);
+    return true;
+}
+
+Geographic Projection::geographic(double north, double east) const
+{
+    return {qBound(-90.0, qRadiansToDegrees(latitude_ + north / earthRadius), 90.0),
+            std::remainder(qRadiansToDegrees(longitude_ + east / (earthRadius * cosLatitude_)), 360.0)};
+}
+
+qglviewer::Vec Projection::project(const qglviewer::Vec &p) const
+{
+    const auto surface = basis(qBound(-M_PI / 2.0, latitude_ + p.x / earthRadius, M_PI / 2.0),
+                               p.z / (earthRadius * cosLatitude_)).up;
+    const double radius = earthRadius + p.y;
+    return {radius * (surface.z * cosLatitude_ - surface.x * sinLatitude_),
+            radius * (surface.x * cosLatitude_ + surface.z * sinLatitude_) - earthRadius,
+            radius * surface.y};
+}
+
+qglviewer::Vec Projection::unproject(const qglviewer::Vec &p) const
+{
+    const double up = p.y + earthRadius;
+    const double x = up * cosLatitude_ - p.x * sinLatitude_;
+    const double z = up * sinLatitude_ + p.x * cosLatitude_;
+    const double latitude = std::atan2(z, std::hypot(x, p.z));
+    const double longitudeDelta = std::atan2(p.z, x);
+    return {(latitude - latitude_) * earthRadius,
+            std::hypot(std::hypot(x, p.z), z) - earthRadius,
+            longitudeDelta * earthRadius * cosLatitude_};
+}
+
+qglviewer::Vec Projection::rotate(double north, double east, const qglviewer::Vec &vector) const
+{
+    const auto axes = basis(qBound(-M_PI / 2.0, latitude_ + north / earthRadius, M_PI / 2.0),
+                            east / (earthRadius * cosLatitude_));
+    const auto v = vector.x * axes.north + vector.y * axes.up + vector.z * axes.east;
+    return {v.z * cosLatitude_ - v.x * sinLatitude_, v.x * cosLatitude_ + v.z * sinLatitude_, v.y};
 }
 
 } // namespace FullereneGrid

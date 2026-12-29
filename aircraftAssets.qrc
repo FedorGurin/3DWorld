@@ -1,0 +1,7 @@
+<RCC>
+    <qresource prefix="/aircraft">
+        <file alias="npu.obj">libs/npu_aircraft.obj</file>
+        <file alias="npu.mtl">libs/npu_aircraft.mtl</file>
+        <file alias="demo.txt">examples/amphibian.txt</file>
+    </qresource>
+</RCC>

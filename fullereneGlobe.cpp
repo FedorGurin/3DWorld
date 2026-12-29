@@ -1,6 +1,7 @@
 #include "fullereneGlobe.h"
 
 #include "fullereneGrid.h"
+#include "fractalHeight.h"
 #include "terrainColor.h"
 #include "terrainStreamer.h"
 #include "view3DSky.h"
@@ -12,6 +13,7 @@
 #include <QFileInfo>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QLineF>
 #include <QMatrix4x4>
 #include <QMouseEvent>
 #include <QNetworkAccessManager>
@@ -23,16 +25,19 @@
 #include <QOpenGLWidget>
 #include <QPainter>
 #include <QPushButton>
+#include <QQuaternion>
 #include <QSaveFile>
 #include <QSet>
 #include <QShortcut>
 #include <QStandardPaths>
 #include <QTimer>
+#include <QVariantAnimation>
 #include <QVBoxLayout>
 #include <QtMath>
 #include <array>
 #include <cstddef>
 #include <functional>
+#include <limits>
 #include <memory>
 
 namespace {
@@ -41,23 +46,52 @@ constexpr int tileZoom = 2;
 constexpr int tileCount = 1 << tileZoom;
 constexpr int tileSize = 256;
 constexpr int atlasSize = tileCount * tileSize;
-constexpr double earthRadius = 6371000.0;
-constexpr double reliefScale = 35.0;
-constexpr float returnZoom = 2.0f;
+using FullereneGrid::earthRadius;
+constexpr float overviewReliefScale = 35.0f;
+constexpr float returnZoom = 28.0f;
+constexpr float regionBlendStart = 6.0f;
+constexpr float solarOverviewZoom = 0.27f;
 constexpr char overviewMap[] = ":/globe/earth.jpg";
 constexpr char overviewCredit[] = "Sentinel-2 cloudless 2016 · EOX IT Services GmbH · "
                                   "Modified Copernicus Sentinel data 2016 · CC BY 4.0";
+
+struct Body {
+    QVector3D position;
+    float radius;
+    const char *map;
+};
+
+// Distances form a compact navigation view. Radii are proportional to Earth's radius.
+const std::array<Body, 4> bodies{{
+    {{0.0f, 0.0f, 0.0f}, 1.0f, nullptr},
+    {{-0.6f, -3.3f, 0.6f}, 0.950f, ":/globe/venus.jpg"},
+    {{0.6f, 3.5f, 0.85f}, 0.532f, ":/globe/mars.jpg"},
+    {{2.0f, -0.25f, -1.35f}, 0.273f, ":/globe/moon.jpg"},
+}};
+
+float smoothStep(float from, float to, float value)
+{
+    const float t = qBound(0.0f, (value - from) / (to - from), 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
 
 constexpr char vertexShader[] = R"GLSL(
     attribute vec3 position;
     attribute vec3 surfaceColor;
     uniform mat4 transform;
+    uniform bool geographicMap;
+    uniform bool drawGrid;
+    uniform float reliefScale;
     varying vec3 direction;
     varying vec3 baseColor;
     void main() {
         direction = position;
         baseColor = surfaceColor;
-        gl_Position = transform * vec4(position, 1.0);
+        vec3 radial = normalize(position);
+        vec3 surface = geographicMap ? radial : radial * (1.0 + (length(position) - 1.0) * reliefScale);
+        if (drawGrid)
+            surface *= 1.0006;
+        gl_Position = transform * vec4(surface, 1.0);
     }
 )GLSL";
 
@@ -99,6 +133,12 @@ struct Vertex {
     QVector3D color;
 };
 
+struct BodyMarker {
+    QPointF center;
+    qreal radius = 0.0;
+    float depth = 1.0f;
+};
+
 } // namespace
 
 class GlobeSurface : public QOpenGLWidget, protected QOpenGLFunctions {
@@ -114,6 +154,31 @@ public:
         rebuild_.setSingleShot(true);
         rebuild_.setInterval(80);
         connect(&rebuild_, &QTimer::timeout, this, &GlobeSurface::rebuildGeometry);
+        animation_.setStartValue(0.0f);
+        animation_.setEndValue(1.0f);
+        connect(&animation_, &QVariantAnimation::valueChanged, this, [this](const QVariant &value) {
+            const float t = value.toFloat();
+            if (flying_) {
+                const float travel = smoothStep(0.12f, 0.88f, t);
+                center_ = startCenter_ + (bodies[body_].position - startCenter_) * travel;
+                const float wide = qMin(startZoom_, solarOverviewZoom);
+                const float arrive = 1.0f / bodies[body_].radius;
+                zoom_ = t < 0.5f
+                    ? interpolateZoom(startZoom_, wide, smoothStep(0.0f, 0.5f, t))
+                    : interpolateZoom(wide, arrive, smoothStep(0.5f, 1.0f, t));
+            } else {
+                zoom_ = interpolateZoom(startZoom_, targetZoom_, smoothStep(0.0f, 1.0f, t));
+            }
+            update();
+        });
+        connect(&animation_, &QVariantAnimation::finished, this, [this] {
+            if (flying_) {
+                targetZoom_ = zoom_;
+                flying_ = false;
+            } else if (body_ == 0 && targetZoom_ >= returnZoom) {
+                returnToLocal();
+            }
+        });
         setLevel(4);
     }
 
@@ -125,10 +190,24 @@ public:
 
     void centerOn(double latitude, double longitude)
     {
+        animation_.stop();
+        flying_ = false;
+        body_ = 0;
+        center_ = bodies.front().position;
         latitude_ = qBound(-89.5, latitude, 89.5);
         longitude_ = longitude;
-        zoom_ = 1.0f;
+        regionalDirection_ = FullereneGrid::direction(latitude_, longitude_);
+        zoom_ = targetZoom_ = 1.0f;
         update();
+    }
+
+    void setRegionalFrame(const QImage &frame, bool fromRegionalZoom)
+    {
+        regionalFrame_ = frame;
+        if (fromRegionalZoom) {
+            zoom_ = targetZoom_ = returnZoom;
+            zoomTo(returnZoom / 1.22f);
+        }
     }
 
     void setObject(bool valid, double latitude, double longitude)
@@ -154,11 +233,17 @@ public:
         rebuild_.start();
     }
 
-    void setBodyTexture(const QString &resource)
+    void flyTo(int body)
     {
-        bodyImage_ = resource.isEmpty() ? QImage() : QImage(resource).convertToFormat(QImage::Format_RGBA8888);
-        atlasDirty_ = true;
-        rebuildGeometry();
+        if (body == body_)
+            return;
+        animation_.stop();
+        flying_ = true;
+        body_ = body;
+        startCenter_ = center_;
+        startZoom_ = zoom_;
+        animation_.setDuration(1250);
+        animation_.start();
     }
 
     void setTile(int x, int y, bool satellite, const QImage &image)
@@ -167,8 +252,7 @@ public:
             QPainter painter(&atlas_);
             painter.setRenderHint(QPainter::SmoothPixmapTransform);
             painter.drawImage(QRect(x * tileSize, y * tileSize, tileSize, tileSize), image);
-            if (bodyImage_.isNull())
-                atlasDirty_ = true;
+            atlasDirty_ = true;
         } else {
             heightTiles_[y * tileCount + x] = image;
             rebuild_.start();
@@ -193,8 +277,10 @@ public:
         const bool hadOrbits = orbitalOverview();
         orbits_[0] = std::move(gps);
         orbits_[1] = std::move(starlink);
-        if (hadOrbits != orbitalOverview())
-            zoom_ = 1.0f;
+        if (!hadOrbits && orbitalOverview() && !flying_) {
+            const float range = qMax(orbits_[0].radius, orbits_[1].radius);
+            zoomTo(qMin(zoom_, 1.0f / range));
+        }
         update();
     }
 
@@ -208,6 +294,7 @@ public:
 
     std::function<void()> returnToLocal;
     std::function<void(int)> changeTime;
+    std::function<void(int)> chooseBody;
 
 protected:
     void initializeGL() override
@@ -224,7 +311,9 @@ protected:
         }
         triangleBuffer_.create();
         edgeBuffer_.create();
-        glGenTextures(1, &texture_);
+        glGenTextures(int(textures_.size()), textures_.data());
+        for (std::size_t i = 1; i < bodies.size(); ++i)
+            uploadTexture(textures_[i], QImage(QString::fromLatin1(bodies[i].map)).convertToFormat(QImage::Format_RGBA8888));
         geometryDirty_ = atlasDirty_ = true;
     }
 
@@ -240,15 +329,26 @@ protected:
             return;
         }
 
-        const QVector3D eye = FullereneGrid::direction(latitude_, longitude_);
+        QVector3D eye = FullereneGrid::direction(latitude_, longitude_);
+        const bool nearRegion = body_ == 0 && !flying_ && !regionalFrame_.isNull();
+        const float blend = nearRegion ? smoothStep(regionBlendStart, returnZoom, zoom_) : 0.0f;
+        if (blend > 0.0f) {
+            const auto turn = QQuaternion::rotationTo(eye, regionalDirection_);
+            eye = QQuaternion::slerp(QQuaternion(), turn, blend).rotatedVector(eye);
+        }
         const double aspect = width() / qMax(1.0, double(height()));
-        const float orbitRadius = orbitalOverview() ? qMax(orbits_[0].radius, orbits_[1].radius) : 1.0f;
-        const float extent = 1.16f * orbitRadius / zoom_;
+        const float extent = 1.16f / zoom_;
+        const float reliefScale = 1.0f + (overviewReliefScale - 1.0f) * (1.0f - smoothStep(1.0f, regionBlendStart, zoom_));
         const float w = extent * qMax(1.0, aspect), h = extent * qMax(1.0, 1.0 / aspect);
         QMatrix4x4 transform;
-        transform.ortho(-w, w, -h, h, 0.1f, orbitRadius * 7.0f);
-        transform.lookAt(eye * orbitRadius * 3.0f, QVector3D(), QVector3D(0, 0, 1));
-
+        transform.ortho(-w, w, -h, h, 0.1f, 36.0f);
+        transform.lookAt(center_ + eye * 16.0f, center_, QVector3D(0, 0, 1));
+        const auto screen = [this](const QVector3D &p) {
+            return QPointF((p.x() + 1) * width() / 2.0, (1 - p.y()) * height() / 2.0);
+        };
+        const auto projected = [&transform, &screen](const QVector3D &point) {
+            return screen(transform.map(point));
+        };
         if (geometryDirty_) {
             triangleBuffer_.bind();
             triangleBuffer_.allocate(triangles_.constData(), triangles_.size() * sizeof(Vertex));
@@ -258,59 +358,99 @@ protected:
         }
 
         glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, texture_);
-        const bool earth = bodyImage_.isNull();
-        const QImage &map = earth ? atlas_ : bodyImage_;
-        if (atlasDirty_ && !map.isNull()) {
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, map.width(), map.height(), 0, GL_RGBA, GL_UNSIGNED_BYTE,
-                         map.constBits());
+        if (atlasDirty_ && !atlas_.isNull()) {
+            uploadTexture(textures_.front(), atlas_);
             atlasDirty_ = false;
         }
-
         glEnable(GL_DEPTH_TEST);
         glDisable(GL_BLEND);
         shader_->bind();
-        shader_->setUniformValue("transform", transform);
         shader_->setUniformValue("atlas", 0);
-        const bool previewLighting = !earth || sun_.isNull();
-        shader_->setUniformValue("lightDirection", previewLighting ? (eye + QVector3D(0, 0, 0.6f)).normalized() : sun_);
-        shader_->setUniformValue("ambient", previewLighting ? 0.66f : 0.14f);
-        shader_->setUniformValue("geographicMap", !earth);
-        shader_->setUniformValue("drawGrid", false);
-        drawBuffer(triangleBuffer_, GL_TRIANGLES, triangles_.size());
-        if (grid_) {
-            glEnable(GL_BLEND);
-            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-            shader_->setUniformValue("drawGrid", true);
-            drawBuffer(edgeBuffer_, GL_LINES, edges_.size());
-            glDisable(GL_BLEND);
+        shader_->setUniformValue("reliefScale", reliefScale);
+        for (int i = 0; i < int(bodies.size()); ++i) {
+            const Body &body = bodies[i];
+            const QVector3D center = transform.map(body.position);
+            const float visibleRadius = body.radius * (i == 0 ? 1.05f : 1.0f);
+            const bool visible = std::abs(center.x()) <= 1.0f + visibleRadius / w &&
+                                 std::abs(center.y()) <= 1.0f + visibleRadius / h;
+            markers_[i] = visible ? BodyMarker{screen(center), body.radius * height() * 0.5 / h, center.z()}
+                                  : BodyMarker{};
+            if (!visible)
+                continue;
+            QMatrix4x4 model = transform;
+            model.translate(body.position);
+            model.scale(body.radius);
+            glBindTexture(GL_TEXTURE_2D, textures_[i]);
+            const bool earth = i == 0;
+            const bool previewLighting = !earth || sun_.isNull();
+            shader_->setUniformValue("transform", model);
+            shader_->setUniformValue("lightDirection", previewLighting ? (eye + QVector3D(0, 0, 0.6f)).normalized() : sun_);
+            shader_->setUniformValue("ambient", previewLighting ? 0.66f : 0.14f);
+            shader_->setUniformValue("geographicMap", !earth);
+            shader_->setUniformValue("drawGrid", false);
+            drawBuffer(triangleBuffer_, GL_TRIANGLES, triangles_.size());
+            if (grid_ && markers_[i].radius >= 54 && zoom_ < regionBlendStart) {
+                glEnable(GL_BLEND);
+                glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+                shader_->setUniformValue("drawGrid", true);
+                drawBuffer(edgeBuffer_, GL_LINES, edges_.size());
+                glDisable(GL_BLEND);
+            }
         }
         shader_->release();
         glBindTexture(GL_TEXTURE_2D, 0);
         glDisable(GL_DEPTH_TEST);
 
-        if (!earth)
-            return;
-        const auto projected = [this, &transform](const QVector3D &point) {
-            const QVector3D p = transform.map(point);
-            return QPointF((p.x() + 1) * width() / 2.0, (1 - p.y()) * height() / 2.0);
-        };
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing);
         if (orbitalOverview())
             paintOrbits(painter, eye, projected);
-        if (QVector3D::dotProduct(object_, eye) > 0.025f) {
+        if (body_ == 0 && QVector3D::dotProduct(object_, eye) > 0.025f) {
             painter.setPen(QPen(QColor(20, 33, 46), 2));
             painter.setBrush(QColor(255, 204, 80));
-            painter.drawEllipse(projected(reliefVertex(object_).position), 5.0, 5.0);
+            const float radius = 1.0f + (reliefVertex(object_).position.length() - 1.0f) * reliefScale;
+            painter.drawEllipse(projected(object_ * radius), 5.0, 5.0);
+        }
+        if (zoom_ < 0.67f && !flying_) {
+            const QString names[] = {tr("Земля"), tr("Венера"), tr("Марс"), tr("Луна")};
+            painter.setPen(QColor(216, 232, 249));
+            for (int i = 0; i < int(markers_.size()); ++i) {
+                const auto &marker = markers_[i];
+                if (marker.radius >= 4.0 && rect().contains(marker.center.toPoint()))
+                    painter.drawText(QRectF(marker.center.x() - 52.0, marker.center.y() + marker.radius + 5.0,
+                                            104.0, 22.0), Qt::AlignCenter, names[i]);
+            }
+        }
+        if (blend > 0.0f) {
+            painter.setOpacity(blend);
+            painter.setRenderHint(QPainter::SmoothPixmapTransform);
+            painter.drawImage(rect(), regionalFrame_);
         }
     }
 
-    void mousePressEvent(QMouseEvent *event) override { lastMouse_ = event->pos(); }
+    void mousePressEvent(QMouseEvent *event) override
+    {
+        pressPosition_ = lastMouse_ = event->pos();
+    }
+
+    void mouseReleaseEvent(QMouseEvent *event) override
+    {
+        if (event->button() != Qt::LeftButton || flying_ ||
+            (event->pos() - pressPosition_).manhattanLength() > 5 || zoom_ >= 0.67f)
+            return;
+        int picked = -1;
+        float nearest = 1.0f;
+        for (int i = 0; i < int(markers_.size()); ++i) {
+            const auto &marker = markers_[i];
+            if (marker.radius > 0.0 && marker.depth < nearest &&
+                QLineF(event->pos(), marker.center).length() <= qMax(12.0, marker.radius)) {
+                picked = i;
+                nearest = marker.depth;
+            }
+        }
+        if (picked >= 0)
+            chooseBody(picked);
+    }
 
     void mouseMoveEvent(QMouseEvent *event) override
     {
@@ -323,7 +463,7 @@ protected:
             changeTime(delta.x());
             return;
         }
-        const double angularStep = 110.0 / (qMax(1, qMin(width(), height())) * zoom_);
+        const double angularStep = 110.0 / (qMax(1, qMin(width(), height())) * qMax(0.5f, zoom_));
         longitude_ = std::remainder(longitude_ - delta.x() * angularStep, 360.0);
         latitude_ = qBound(-89.5, latitude_ + delta.y() * angularStep, 89.5);
         update();
@@ -331,20 +471,45 @@ protected:
 
     void wheelEvent(QWheelEvent *event) override
     {
-        const float delta = event->angleDelta().y();
-        const bool autoReturn = bodyImage_.isNull() && !orbitalOverview();
-        zoom_ = qBound(0.7f, zoom_ * std::pow(1.22f, delta / 120.0f), autoReturn ? returnZoom : 4.0f);
         event->accept();
-        if (autoReturn && zoom_ >= returnZoom)
-            returnToLocal();
-        else
-            update();
+        const int delta = event->angleDelta().y();
+        if (flying_ || delta == 0)
+            return;
+        const float limit = body_ == 0 && !orbitalOverview() ? returnZoom : 5.0f / bodies[body_].radius;
+        zoomTo(qBound(0.16f, targetZoom_ * std::pow(1.22f, delta / 120.0f), limit));
     }
 
 private:
     bool orbitalOverview() const
     {
-        return bodyImage_.isNull() && (!orbits_[0].positions.isEmpty() || !orbits_[1].positions.isEmpty());
+        return body_ == 0 && !flying_ && (!orbits_[0].positions.isEmpty() || !orbits_[1].positions.isEmpty());
+    }
+
+    static float interpolateZoom(float from, float to, float amount)
+    {
+        return from * std::pow(to / from, amount);
+    }
+
+    void zoomTo(float zoom)
+    {
+        animation_.stop();
+        startZoom_ = zoom_;
+        targetZoom_ = zoom;
+        animation_.setDuration(200);
+        animation_.start();
+    }
+
+    void uploadTexture(GLuint texture, const QImage &map)
+    {
+        if (map.isNull())
+            return;
+        glBindTexture(GL_TEXTURE_2D, texture);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, map.width(), map.height(), 0, GL_RGBA, GL_UNSIGNED_BYTE,
+                     map.constBits());
     }
 
     void paintOrbits(QPainter &painter, const QVector3D &eye,
@@ -376,9 +541,8 @@ private:
     void releaseGL()
     {
         makeCurrent();
-        if (texture_)
-            glDeleteTextures(1, &texture_);
-        texture_ = 0;
+        glDeleteTextures(int(textures_.size()), textures_.data());
+        textures_.fill(0);
         triangleBuffer_.destroy();
         edgeBuffer_.destroy();
         shader_.reset();
@@ -405,21 +569,38 @@ private:
     {
         const double latitudeSin = direction.z();
         float height = 0;
-        if (bodyImage_.isNull() && std::abs(latitudeSin) < 0.99627208) {
+        if (std::abs(latitudeSin) < 0.99627208) {
             const double u = 0.5 + std::atan2(direction.y(), direction.x()) / (2.0 * M_PI);
             const double v = 0.5 - std::atanh(latitudeSin) / (2.0 * M_PI);
-            const int x = int(u * atlasSize) % atlasSize;
-            const int y = qBound(0, int(v * atlasSize), atlasSize - 1);
-            const QImage &image = heightTiles_[(y / tileSize) * tileCount + x / tileSize];
-            if (!image.isNull()) {
-                const QRgb p = image.pixel(x % tileSize, y % tileSize);
-                height = qRed(p) * 256 + qGreen(p) + qBlue(p) / 256.0f - 32768;
+            const double mapX = u * atlasSize - 0.5, mapY = v * atlasSize - 0.5;
+            const int x = int(std::floor(mapX)), y = int(std::floor(mapY));
+            const double spacing = 2.0 * M_PI * earthRadius * std::sqrt(1.0 - latitudeSin * latitudeSin) / atlasSize;
+            std::array<double, 4> rows;
+            for (int i = 0; i < 4; ++i) {
+                std::array<double, 4> cells;
+                for (int j = 0; j < 4; ++j)
+                    cells[j] = elevationPixel(x + j - 1, y + i - 1);
+                rows[i] = interpolateFractalHeight(cells, mapX - x, spacing);
             }
+            const double sample = interpolateFractalHeight(rows, mapY - y, spacing);
+            if (std::isfinite(sample))
+                height = float(sample);
         }
         float rgb[3];
         terrainColor(height, 1.0f, rgb);
-        const float radius = 1.0 + qBound(0.0f, height, 9000.0f) * reliefScale / earthRadius;
+        const float radius = 1.0 + qBound(0.0f, height, 9000.0f) / earthRadius;
         return {direction * radius, {rgb[0], rgb[1], rgb[2]}};
+    }
+
+    double elevationPixel(int x, int y) const
+    {
+        x = (x + atlasSize) % atlasSize;
+        y = qBound(0, y, atlasSize - 1);
+        const QImage &image = heightTiles_[(y / tileSize) * tileCount + x / tileSize];
+        if (image.isNull())
+            return std::numeric_limits<double>::quiet_NaN();
+        const QRgb p = image.pixel(x % tileSize, y % tileSize);
+        return qRed(p) * 256 + qGreen(p) + qBlue(p) / 256.0 - 32768.0;
     }
 
     void rebuildGeometry()
@@ -443,7 +624,7 @@ private:
                 triangles_ << points[a] << center << points[b];
                 const quint64 edge = (quint64(qMin(a, b)) << 32) | quint32(qMax(a, b));
                 if (!drawn.contains(edge)) {
-                    edges_ << Vertex{points[a].position * 1.0005f, {}} << Vertex{points[b].position * 1.0005f, {}};
+                    edges_ << points[a] << points[b];
                     drawn.insert(edge);
                 }
             }
@@ -456,18 +637,23 @@ private:
     QVector<Vertex> triangles_, edges_;
     std::array<QImage, tileCount * tileCount> heightTiles_;
     QImage atlas_;
-    QImage bodyImage_;
+    QImage regionalFrame_;
     QTimer rebuild_;
-    QPoint lastMouse_;
+    QVariantAnimation animation_;
+    QPoint pressPosition_, lastMouse_;
+    QVector3D regionalDirection_, center_, startCenter_;
+    std::array<BodyMarker, bodies.size()> markers_;
+    int body_ = 0;
+    bool flying_ = false;
     QVector3D object_;
     QVector3D sun_;
     std::array<SatelliteOrbits::Layer, 2> orbits_;
     double latitude_ = 35.0, longitude_ = 35.0;
-    float zoom_ = 1.0f;
+    float zoom_ = 1.0f, targetZoom_ = 1.0f, startZoom_ = 1.0f;
     bool grid_ = true;
     bool geometryDirty_ = false;
     bool atlasDirty_ = true;
-    GLuint texture_ = 0;
+    std::array<GLuint, bodies.size()> textures_{};
     std::unique_ptr<QOpenGLShaderProgram> shader_;
     QOpenGLBuffer triangleBuffer_, edgeBuffer_;
 };
@@ -479,11 +665,10 @@ FullereneGlobe::FullereneGlobe(TerrainStreamer *terrain, QWidget *parent)
 {
     setAutoFillBackground(true);
     setFocusProxy(surface_);
+    surface_->setToolTip(tr("Колесо меняет масштаб. Перетаскивание вращает обзор. "
+                           "Нажмите на небесное тело, чтобы приблизиться к нему."));
     auto *local = new QPushButton(tr("Вернуться к полёту"), this);
-    body_->addItem(tr("Земля"), QString());
-    body_->addItem(tr("Венера"), QStringLiteral(":/globe/venus.jpg"));
-    body_->addItem(tr("Марс"), QStringLiteral(":/globe/mars.jpg"));
-    body_->addItem(tr("Луна"), QStringLiteral(":/globe/moon.jpg"));
+    body_->addItems({tr("Земля"), tr("Венера"), tr("Марс"), tr("Луна")});
     body_->setItemData(1, tr("Средний радиус 6052 км"), Qt::UserRole + 1);
     body_->setItemData(2, tr("Средний радиус 3390 км"), Qt::UserRole + 1);
     body_->setItemData(3, tr("Средний радиус 1737 км"), Qt::UserRole + 1);
@@ -512,9 +697,7 @@ FullereneGlobe::FullereneGlobe(TerrainStreamer *terrain, QWidget *parent)
     layout->addWidget(attribution_);
     connect(local, &QPushButton::clicked, this, &FullereneGlobe::localViewRequested);
     connect(body_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int index) {
-        surface_->setBodyTexture(body_->currentData().toString());
-        surface_->centerOn(index == 0 ? terrain_->originLat() : 10.0,
-                           index == 0 ? terrain_->originLon() : 0.0);
+        surface_->flyTo(index);
         gps_->setVisible(index == 0);
         starlink_->setVisible(index == 0);
         updateSkyAndOrbits();
@@ -530,6 +713,7 @@ FullereneGlobe::FullereneGlobe(TerrainStreamer *terrain, QWidget *parent)
     }
     surface_->returnToLocal = [this] { emit localViewRequested(); };
     surface_->changeTime = [this](int pixels) { emit skyTimeShiftRequested(pixels); };
+    surface_->chooseBody = [this](int index) { body_->setCurrentIndex(index); };
     for (auto *layer : {gps_, starlink_}) {
         connect(layer, &QCheckBox::toggled, this, [this] {
             loadOrbitCatalogs();
@@ -553,6 +737,11 @@ void FullereneGlobe::selectEarth()
 void FullereneGlobe::centerOn(double latitude, double longitude)
 {
     surface_->centerOn(latitude, longitude);
+}
+
+void FullereneGlobe::setRegionalFrame(const QImage &frame, bool fromRegionalZoom)
+{
+    surface_->setRegionalFrame(frame, fromRegionalZoom);
 }
 
 void FullereneGlobe::setObjectPosition(bool valid, double latitude, double longitude)

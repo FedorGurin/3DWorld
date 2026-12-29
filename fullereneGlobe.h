@@ -17,6 +17,7 @@ public:
     explicit FullereneGlobe(TerrainStreamer *terrain, QWidget *parent);
     void selectEarth();
     void centerOn(double latitude, double longitude);
+    void setRegionalFrame(const QImage &frame, bool fromRegionalZoom);
     void setObjectPosition(bool valid, double latitude, double longitude);
     void setSkyTime(bool astronomical, const QDateTime &utc);
     void reloadTiles();

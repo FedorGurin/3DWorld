@@ -23,7 +23,7 @@
 #endif
 
 //! радиус Земли, м
-static const double EARTH_R = 6371000.0;
+static const double EARTH_R = FullereneGrid::earthRadius;
 //! размер тайла, пиксели
 static const int TILE_PX = 256;
 //! одновременных запросов
@@ -75,6 +75,7 @@ TerrainStreamer::TerrainStreamer(QObject *parent) : QObject(parent)
     inFlight = 0;
     lat0 = 43.35;
     lon0 = 42.44;
+    projection.setOrigin(lat0, lon0);
     imageryEnabled = true;
 
     // ближний слой: ~14 км на тайл в средних широтах, 9x9 тайлов;
@@ -103,8 +104,22 @@ void TerrainStreamer::setOrigin(double lat, double lon)
         return;
     lat0 = qBound(-84.0, lat, 84.0);
     lon0 = lon;
+    projection.setOrigin(lat0, lon0);
     // координаты всех тайлов зависят от начала координат
     clear();
+}
+
+void TerrainStreamer::setMapPlacement(double rotationDegrees, double north, double east)
+{
+    const double angle = rotationDegrees * M_PI / 180.0;
+    if (mapAngle == angle && mapNorth == north && mapEast == east)
+        return;
+    mapAngle = angle;
+    mapNorth = north;
+    mapEast = east;
+    for (auto &level : levels)
+        for (auto &tile : level.tiles)
+            releaseGeometry(tile);
 }
 
 void TerrainStreamer::setImagery(bool value)
@@ -292,10 +307,9 @@ bool TerrainStreamer::hasImagery() const
 
 bool TerrainStreamer::groundHeight(double x, double z, double &height, bool includeFlat) const
 {
-    const double lat = lat0 + x / EARTH_R * 180.0 / M_PI;
+    const auto [lat, lon] = projection.geographic(x, z);
     if (qAbs(lat) > 85.05)
         return false;
-    const double lon = remainder(lon0 + z / (EARTH_R * cos(lat0 * M_PI / 180.0)) * 180.0 / M_PI, 360.0);
     for (const TLevel &level : levels) {
         const double tx = lonToTile(lon, level.zoom);
         const double ty = latToTile(lat, level.zoom);
@@ -326,9 +340,7 @@ bool TerrainStreamer::groundHeight(double x, double z, double &height, bool incl
 
 void TerrainStreamer::update(double focusX, double focusZ)
 {
-    // точка фокуса в географических координатах (касательная плоскость в начале координат)
-    const double lat = lat0 + focusX / EARTH_R * 180.0 / M_PI;
-    const double lon = remainder(lon0 + focusZ / (EARTH_R * cos(lat0 * M_PI / 180.0)) * 180.0 / M_PI, 360.0);
+    const auto [lat, lon] = projection.geographic(focusX, focusZ);
     for(int l = 0; l < levels.size(); l++)
         updateLevel(l, qBound(-84.0, lat, 84.0), lon);
     pump();
@@ -688,12 +700,13 @@ void TerrainStreamer::buildTile(TTile &tile, const QImage &image, int sourceZoom
     }
 }
 
-GLuint TerrainStreamer::compileRegion(const TTile &tile, int i0, int i1, int j0, int j1, bool textured)
+GLuint TerrainStreamer::compileRegion(const TTile &tile, const QVector<ProjectedVertex> &projected,
+                                     int i0, int i1, int j0, int j1, bool textured)
 {
     const int g = tile.g;
     const float *v = tile.vertices.constData();
     const float inv = 1.0f / float(g - 1);
-    auto vertex = [&](int i, int j, float drop)
+    auto vertex = [&](int i, int j, bool skirt)
     {
         const float *p = v + (i * g + j) * 9;
         if(textured)
@@ -703,8 +716,10 @@ GLuint TerrainStreamer::compileRegion(const TTile &tile, int i0, int i1, int j0,
             glTexCoord2f(j * inv, i * inv);
         }else
             glColor3fv(p + 6);
-        glNormal3fv(p + 3);
-        glVertex3f(p[0], p[1] - drop, p[2]);
+        const auto &position = projected[i * g + j];
+        const auto &point = skirt ? position.skirt : position.point;
+        glNormal3f(position.normal.x(), position.normal.y(), position.normal.z());
+        glVertex3f(point.x(), point.y(), point.z());
     };
     GLuint list = glGenLists(1);
     glNewList(list, GL_COMPILE);
@@ -713,23 +728,23 @@ GLuint TerrainStreamer::compileRegion(const TTile &tile, int i0, int i1, int j0,
         glBegin(GL_TRIANGLE_STRIP);
         for(int j = j0; j <= j1; j++)
         {
-            vertex(i, j, 0.0f);
-            vertex(i + 1, j, 0.0f);
+            vertex(i, j, false);
+            vertex(i + 1, j, false);
         }
         glEnd();
     }
     // "юбки" по четырем краям блока закрывают щели на стыках
     glBegin(GL_QUAD_STRIP);
-    for(int j = j0; j <= j1; j++) {vertex(i0, j, 0.0f); vertex(i0, j, SKIRT_DEPTH);}
+    for(int j = j0; j <= j1; j++) {vertex(i0, j, false); vertex(i0, j, true);}
     glEnd();
     glBegin(GL_QUAD_STRIP);
-    for(int j = j0; j <= j1; j++) {vertex(i1, j, 0.0f); vertex(i1, j, SKIRT_DEPTH);}
+    for(int j = j0; j <= j1; j++) {vertex(i1, j, false); vertex(i1, j, true);}
     glEnd();
     glBegin(GL_QUAD_STRIP);
-    for(int i = i0; i <= i1; i++) {vertex(i, j0, 0.0f); vertex(i, j0, SKIRT_DEPTH);}
+    for(int i = i0; i <= i1; i++) {vertex(i, j0, false); vertex(i, j0, true);}
     glEnd();
     glBegin(GL_QUAD_STRIP);
-    for(int i = i0; i <= i1; i++) {vertex(i, j1, 0.0f); vertex(i, j1, SKIRT_DEPTH);}
+    for(int i = i0; i <= i1; i++) {vertex(i, j1, false); vertex(i, j1, true);}
     glEnd();
     glEndList();
     return list;
@@ -737,13 +752,28 @@ GLuint TerrainStreamer::compileRegion(const TTile &tile, int i0, int i1, int j0,
 
 void TerrainStreamer::compileTile(TTile &tile, bool textured)
 {
+    const double cs = cos(mapAngle), sn = sin(mapAngle);
+    QVector<ProjectedVertex> projected;
+    projected.reserve(tile.g * tile.g);
+    for (int i = 0; i < tile.vertices.size(); i += 9) {
+        const float *p = tile.vertices.constData() + i;
+        const double x = p[0] + mapNorth, z = p[2] + mapEast;
+        const qglviewer::Vec chart(x * cs + z * sn, p[1], -x * sn + z * cs);
+        const auto normal = projection.rotate(chart.x, chart.z,
+                                             {p[3] * cs + p[5] * sn, p[4], -p[3] * sn + p[5] * cs});
+        const auto point = projection.project(chart);
+        const auto skirt = point - SKIRT_DEPTH * projection.rotate(chart.x, chart.z, {0, 1, 0});
+        projected.append({QVector3D(point.x, point.y, point.z),
+                          QVector3D(normal.x, normal.y, normal.z),
+                          QVector3D(skirt.x, skirt.y, skirt.z)});
+    }
     const int blocks = levels[tile.level].blocks;
     const int cellsPerBlock = (tile.g - 1) / blocks;
     QVector<GLuint> &lists = textured ? tile.listTex : tile.listColor;
     lists.clear();
     for(int bi = 0; bi < blocks; bi++)
         for(int bj = 0; bj < blocks; bj++)
-            lists.append(compileRegion(tile,
+            lists.append(compileRegion(tile, projected,
                                        bi * cellsPerBlock, (bi + 1) * cellsPerBlock,
                                        bj * cellsPerBlock, (bj + 1) * cellsPerBlock,
                                        textured));

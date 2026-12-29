@@ -11,6 +11,7 @@
 #include <QtGui/qopengl.h>
 
 #include "visualvartiles.h"
+#include "fullereneGrid.h"
 
 class QNetworkAccessManager;
 class QNetworkReply;
@@ -28,6 +29,7 @@ public:
 
     //! географическая точка начала координат сцены, град
     void setOrigin(double lat, double lon);
+    void setMapPlacement(double rotationDegrees, double north, double east);
     double originLat() const {return lat0;}
     double originLon() const {return lon0;}
     //! обновление набора тайлов вокруг точки (x - на север, z - на восток, м)
@@ -112,6 +114,9 @@ private:
         //! -1 - высоты, 0..3 - часть снимка
         int part;
     };
+    struct ProjectedVertex {
+        QVector3D point, normal, skirt;
+    };
     static qint64 key(int x, int y) {return (qint64(x) << 32) | qint64(quint32(y));}
     QString tilePath(int zoom, int x, int y) const;
     QString imagePath(int zoom, int x, int y) const;
@@ -131,7 +136,8 @@ private:
     //! часть снимка готова
     void imagePart(TTile &tile, int part, const QImage &image);
     //! компиляция блока сетки [i0;i1] x [j0;j1]
-    GLuint compileRegion(const TTile &tile, int i0, int i1, int j0, int j1, bool textured);
+    GLuint compileRegion(const TTile &tile, const QVector<ProjectedVertex> &projected,
+                         int i0, int i1, int j0, int j1, bool textured);
     void compileTile(TTile &tile, bool textured);
     //! освобождение ресурсов OpenGL (откладывается до отрисовки)
     void releaseTile(TTile &tile);
@@ -154,6 +160,8 @@ private:
     QString lastStatus;
     QString heightError;
     VisualVarTiles visualVarTiles;
+    FullereneGrid::Projection projection;
+    double mapAngle = 0.0, mapNorth = 0.0, mapEast = 0.0;
     quint64 nextTileSerial = 0;
 };
 
