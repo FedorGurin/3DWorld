@@ -30,6 +30,7 @@ signals:
     void localViewRequested();
     void skyTimeShiftRequested(int pixels);
     void regionalScaleChanged(float factor);
+    void regionalTargetRequested(double latitude, double longitude, const QPointF &cursor, float factor);
     void followObjectRequested();
     void objectApproachFinished();
 

@@ -19,6 +19,7 @@ class Projection {
 public:
     bool setOrigin(double latitude, double longitude);
     Geographic geographic(double north, double east) const;
+    qglviewer::Vec chartCoordinates(double latitude, double longitude) const;
     qglviewer::Vec project(const qglviewer::Vec &chartPoint) const;
     qglviewer::Vec unproject(const qglviewer::Vec &scenePoint) const;
     qglviewer::Vec rotate(double north, double east, const qglviewer::Vec &direction) const;

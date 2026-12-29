@@ -262,6 +262,8 @@ public:
                     : interpolateZoom(approachWide_, returnZoom, smoothStep(0.34f, 1.0f, t));
             } else {
                 zoom_ = interpolateZoom(startZoom_, targetZoom_, smoothStep(0.0f, 1.0f, t));
+                if (!zoomAnchor_.isNull())
+                    holdZoomAnchor();
             }
             if (regionalTransition && regionalBlend() > 0.0f)
                 regionalTransition(returnZoom / zoom_);
@@ -302,6 +304,8 @@ public:
         latitude_ = qBound(-89.5, latitude, 89.5);
         longitude_ = longitude;
         regionalDirection_ = FullereneGrid::direction(latitude_, longitude_);
+        zoomAnchor_ = wheelUp_ = {};
+        manualRegionalView_ = false;
         zoom_ = targetZoom_ = 1.0f;
         update();
     }
@@ -367,6 +371,8 @@ public:
             return;
         travelStartEye_ = viewingDirection();
         animation_.stop();
+        zoomAnchor_ = wheelUp_ = {};
+        manualRegionalView_ = false;
         approaching_ = approachAfterFlight_ = false;
         flying_ = true;
         body_ = body;
@@ -474,6 +480,7 @@ public:
     std::function<void()> objectApproachFinished;
     std::function<void(int, const QVector3D &, float)> imageryView;
     std::function<void(float)> regionalTransition;
+    std::function<void(double, double, const QPointF &, float)> regionalTarget;
 
 protected:
     void initializeGL() override
@@ -521,18 +528,15 @@ protected:
         const float w = extent * qMax(1.0f, aspect), h = extent * qMax(1.0f, 1.0f / aspect);
         const float reliefScale = 1.0f + (overviewReliefScale - 1.0f) * (1.0f - smoothStep(1.0f, regionBlendStart, zoom_));
         const float patchFade = patchClock_.isValid() ? smoothStep(0.0f, patchFadeMs, patchClock_.elapsed()) : 1.0f;
-        QMatrix4x4 orientation;
-        const QVector3D up = std::abs(eye.z()) > 0.9999f ? QVector3D(0, 1, 0) : QVector3D(0, 0, 1);
-        orientation.lookAt(eye, QVector3D(), up);
-        orientation(2, 3) = 0.0f;
+        const QMatrix4x4 orientation = viewRotation(eye);
         if (imageryView && (!flying_ || zoom_ * bodies[body_].radius > 0.80f)) {
-            const float radius = bodies[body_].radius;
-            const float px = (2.0f * tileCursor_.x() / qMax(1, width()) - 1.0f) * w / radius;
-            const float py = (1.0f - 2.0f * tileCursor_.y() / qMax(1, height())) * h / radius;
-            const float depthSquared = 1.0f - px * px - py * py;
-            const bool hover = !flying_ && !approaching_ && rect().contains(tileCursor_) && depthSquared > 0.0f;
-            const auto focus = hover ? orientation.transposed().mapVector(QVector3D(px, py, std::sqrt(depthSquared))) : eye;
-            const float detail = hover ? qMax(1.25f, zoom_ * radius) : zoom_ * radius;
+            const float relativeZoom = zoom_ * bodies[body_].radius;
+            const QPointF cursor(double(tileCursor_.x()) / qMax(1, width()),
+                                 double(tileCursor_.y()) / qMax(1, height()));
+            const QVector3D point = diskPoint(cursor, zoom_);
+            const bool hover = !flying_ && !approaching_ && rect().contains(tileCursor_) && !point.isNull();
+            const auto focus = hover ? orientation.transposed().mapVector(point) : eye;
+            const float detail = hover ? qMax(1.25f, relativeZoom) : relativeZoom;
             imageryView(body_, focus, detail);
         }
         paintStars(orientation, aspect);
@@ -723,6 +727,13 @@ protected:
             changeTime(delta.x());
             return;
         }
+        if (!flying_ && !approaching_ && animation_.state() == QAbstractAnimation::Running) {
+            animation_.stop();
+            targetZoom_ = zoom_;
+        }
+        zoomAnchor_ = wheelUp_ = {};
+        if (manualRegionalView_)
+            regionalFrame_ = {};
         const double angularStep = 110.0 / (qMax(1, qMin(width(), height())) * qMax(0.5f, zoom_));
         longitude_ = std::remainder(longitude_ - delta.x() * angularStep, 360.0);
         latitude_ = qBound(-89.5, latitude_ + delta.y() * angularStep, 89.5);
@@ -743,12 +754,71 @@ protected:
         const int delta = event->angleDelta().y();
         if (flying_ || approaching_ || delta == 0)
             return;
-        const float limit = body_ == 0 && !orbitalOverview() ? returnZoom : 16.0f / bodies[body_].radius;
+        const float limit = body_ == 0 ? returnZoom : 16.0f / bodies[body_].radius;
         const float wide = 1.0f + 0.7f * (1.0f - smoothStep(0.015f, 0.12f, targetZoom_));
-        zoomTo(qBound(overviewZoom() * 0.70f, targetZoom_ * std::pow(1.22f, wide * delta / 120.0f), limit));
+        const float next = qBound(overviewZoom() * 0.70f, targetZoom_ * std::pow(1.22f, wide * delta / 120.0f), limit);
+#if QT_VERSION >= QT_VERSION_CHECK(5, 14, 0)
+        const QPointF pixel = event->position();
+#else
+        const QPointF pixel = event->posF();
+#endif
+        const QPointF cursor(pixel.x() / qMax(1, width()), pixel.y() / qMax(1, height()));
+        const QVector3D eye = viewingDirection();
+        const QMatrix4x4 orientation = viewRotation(eye).transposed();
+        const QVector3D point = diskPoint(cursor, zoom_);
+        const QVector3D anchor = point.isNull() ? QVector3D() : orientation.mapVector(point);
+        tileCursor_ = lastMouse_ = pixel.toPoint();
+        hoverDelay_.stop();
+        if (body_ == 0 && delta > 0 && next > regionBlendStart && regionalTarget) {
+            // An explicit wheel approach enters the viewed region. The aircraft shortcut
+            // uses the separate approachObject animation.
+            const QVector3D target = anchor.isNull() ? eye : anchor;
+            const double latitude = qRadiansToDegrees(std::asin(qBound(-1.0f, target.z(), 1.0f)));
+            const double longitude = qRadiansToDegrees(std::atan2(target.y(), target.x()));
+            manualRegionalView_ = true;
+            regionalTarget(latitude, longitude, anchor.isNull() ? QPointF(0.5, 0.5) : cursor,
+                           qMax(1.0f, returnZoom / qMax(regionBlendStart, zoom_)));
+        }
+        zoomTo(next, anchor, cursor, eye, orientation.mapVector(QVector3D(0, 1, 0)));
     }
 
 private:
+    QMatrix4x4 viewRotation(const QVector3D &eye) const
+    {
+        const QVector3D north = std::abs(eye.z()) > 0.9999f ? QVector3D(0, 1, 0) : QVector3D(0, 0, 1);
+        const QVector3D up = wheelUp_.isNull() || flying_ || approaching_ ? north : wheelUp_;
+        QMatrix4x4 result;
+        result.lookAt(eye, QVector3D(), up);
+        result(2, 3) = 0.0f;
+        return result;
+    }
+
+    QVector3D diskPoint(QPointF cursor, float zoom, bool clamp = false) const
+    {
+        const float aspect = float(width()) / qMax(1, height());
+        const float extent = 1.16f / (zoom * bodies[body_].radius);
+        QVector2D xy((2.0 * cursor.x() - 1.0) * extent * qMax(1.0f, aspect),
+                     (1.0 - 2.0 * cursor.y()) * extent * qMax(1.0f, 1.0f / aspect));
+        if (xy.lengthSquared() >= 1.0f) {
+            if (!clamp)
+                return {};
+            xy.normalize();
+        }
+        return QVector3D(xy.x(), xy.y(), std::sqrt(qMax(0.0f, 1.0f - xy.lengthSquared())));
+    }
+
+    void holdZoomAnchor()
+    {
+        const QVector3D point = diskPoint(zoomCursor_, zoom_, true);
+        const QVector3D right = QVector3D::crossProduct(zoomStartUp_, zoomStartEye_);
+        const QVector3D before = point.x() * right + point.y() * zoomStartUp_ + point.z() * zoomStartEye_;
+        const QQuaternion turn = QQuaternion::rotationTo(before, zoomAnchor_);
+        const QVector3D eye = turn.rotatedVector(zoomStartEye_);
+        wheelUp_ = turn.rotatedVector(zoomStartUp_);
+        latitude_ = qRadiansToDegrees(std::asin(qBound(-1.0f, eye.z(), 1.0f)));
+        longitude_ = qRadiansToDegrees(std::atan2(eye.y(), eye.x()));
+    }
+
     void startApproach()
     {
         approachStartEye_ = viewingDirection();
@@ -769,7 +839,7 @@ private:
             return approachEye_;
         const QVector3D eye = FullereneGrid::direction(latitude_, longitude_);
         const float blend = regionalBlend();
-        if (blend == 0.0f)
+        if (blend == 0.0f || manualRegionalView_ || !zoomAnchor_.isNull())
             return eye;
         const auto turn = QQuaternion::rotationTo(eye, regionalDirection_);
         return QQuaternion::slerp(QQuaternion(), turn, blend).rotatedVector(eye);
@@ -850,9 +920,14 @@ private:
         return from * std::pow(to / from, amount);
     }
 
-    void zoomTo(float zoom)
+    void zoomTo(float zoom, const QVector3D &anchor = {}, const QPointF &cursor = {},
+                const QVector3D &eye = {}, const QVector3D &up = {})
     {
         animation_.stop();
+        zoomAnchor_ = anchor;
+        zoomCursor_ = cursor;
+        zoomStartEye_ = eye;
+        zoomStartUp_ = up;
         startZoom_ = zoom_;
         targetZoom_ = zoom;
         animation_.setDuration(200);
@@ -1045,6 +1120,9 @@ private:
     QVariantAnimation animation_;
     QPoint pressPosition_, lastMouse_;
     QPoint tileCursor_{-1, -1};
+    QPointF zoomCursor_;
+    QVector3D zoomAnchor_, zoomStartEye_, zoomStartUp_, wheelUp_;
+    bool manualRegionalView_ = false;
     QVector3D regionalDirection_, flightEye_, travelStartEye_;
     QVector3D approachStartEye_, approachEye_;
     QQuaternion travelTurn_;
@@ -1082,7 +1160,7 @@ FullereneGlobe::FullereneGlobe(TerrainStreamer *terrain, QWidget *parent)
 {
     setAutoFillBackground(true);
     setFocusProxy(surface_);
-    surface_->setToolTip(tr("Колесо меняет масштаб. Перетаскивание вращает обзор. "
+    surface_->setToolTip(tr("Колесо меняет масштаб вокруг курсора. Перетаскивание вращает обзор. "
                            "Нажмите на небесное тело, чтобы приблизиться к нему."));
     auto *local = new QPushButton(tr("Вернуться к полёту"), this);
     auto *system = new QPushButton(tr("Обзор системы"), this);
@@ -1150,6 +1228,9 @@ FullereneGlobe::FullereneGlobe(TerrainStreamer *terrain, QWidget *parent)
     surface_->changeTime = [this](int pixels) { emit skyTimeShiftRequested(pixels); };
     surface_->chooseBody = [this](int index) { body_->setCurrentIndex(index); };
     surface_->regionalTransition = [this](float factor) { emit regionalScaleChanged(factor); };
+    surface_->regionalTarget = [this](double lat, double lon, const QPointF &cursor, float factor) {
+        emit regionalTargetRequested(lat, lon, cursor, factor);
+    };
     surface_->imageryView = [this](int body, const QVector3D &eye, float zoom) { imagery_->updateView(body, eye, zoom); };
     imagery_->patchReady = [this](GlobeImagery::Patch patch) {
         surface_->setPatch(std::move(patch));

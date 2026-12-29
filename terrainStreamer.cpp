@@ -39,9 +39,9 @@ static const int LEVEL_ZOOM_STEP = 2;
 static const int MAX_PARENT_LEVELS = 4;
 // Keep native XYZ z18 pixels around the flight at a bounded memory cost.
 static constexpr int SAS_DETAIL_ZOOM = 16;
-static constexpr int SAS_DETAIL_WORKERS = 2;
-static constexpr int SAS_RETAINED_TILES = 9;
-static constexpr int SAS_DETAIL_TILE_LIMIT = 28;
+static constexpr int DETAIL_WORKERS = 2;
+static constexpr int RETAINED_DETAIL_TILES = 9;
+static constexpr int DETAIL_TILE_LIMIT = 28;
 
 static double tileToLon(double tx, int z)
 {
@@ -147,7 +147,8 @@ void TerrainStreamer::setImagery(bool value)
     {
         for(int l = 0; l < levels.size(); l++)
             levels[l].centerX = levels[l].centerY = -1;
-        pumpSasDetail();
+        detailX = detailY = -1;
+        pumpRasterDetail();
     }
 }
 
@@ -225,12 +226,12 @@ void TerrainStreamer::clear()
     }
     heightQueue.clear();
     imageQueue.clear();
-    for (const auto &detail : std::as_const(sasDetails))
-        releaseSasDetail(detail);
-    sasDetails.clear();
-    sasDetailQueue.clear();
-    sasDetailX = sasDetailY = -1;
-    sasDetailRadius = 1;
+    for (const auto &detail : std::as_const(rasterDetails))
+        releaseRasterDetail(detail);
+    rasterDetails.clear();
+    detailQueue.clear();
+    detailX = detailY = detailZoom = -1;
+    detailRadius = 1;
     lastStatus.clear();
     heightError.clear();
     for (QNetworkReply *reply : manager->findChildren<QNetworkReply *>()) {
@@ -331,7 +332,7 @@ bool TerrainStreamer::hasImagery() const
 {
     if(imageryEnabled == false)
         return false;
-    for (const auto &detail : sasDetails)
+    for (const auto &detail : rasterDetails)
         if (detail.geometry != 0)
             return true;
     for(const TLevel &level : levels)
@@ -379,46 +380,62 @@ void TerrainStreamer::update(double focusX, double focusZ, double imagerySpan)
     const auto [lat, lon] = projection.geographic(focusX, focusZ);
     for(int l = 0; l < levels.size(); l++)
         updateLevel(l, qBound(-84.0, lat, 84.0), lon);
-    if (imageryEnabled && visualVarTiles.usesSasCache())
-        updateSasDetail(qBound(-84.0, lat, 84.0), lon, imagerySpan);
+    if (imageryEnabled)
+        updateRasterDetail(qBound(-84.0, lat, 84.0), lon, imagerySpan);
     pump();
 }
 
-void TerrainStreamer::updateSasDetail(double latitude, double longitude, double imagerySpan)
+void TerrainStreamer::updateRasterDetail(double latitude, double longitude, double imagerySpan)
 {
-    const auto center = elevationTilePosition(latitude, longitude, SAS_DETAIL_ZOOM);
+    constexpr int firstDetailZoom = 13, lastDetailZoom = 15;
+    const bool sasCache = visualVarTiles.usesSasCache();
+    const double circumference = 2.0 * M_PI * EARTH_R * std::cos(latitude * M_PI / 180.0);
+    const double desiredZoom = std::log2(2.5 * circumference / qMax(1.0, imagerySpan));
+    int zoom = sasCache ? SAS_DETAIL_ZOOM : qBound(firstDetailZoom - 1, int(desiredZoom), lastDetailZoom);
+    if (!sasCache && detailZoom >= firstDetailZoom - 1 && std::abs(zoom - detailZoom) == 1 &&
+        std::abs(desiredZoom - qMax(zoom, detailZoom)) < 0.15)
+        zoom = detailZoom;
+
+    const auto center = elevationTilePosition(latitude, longitude, zoom);
     const int cx = int(center.x()), cy = int(center.y());
-    const int count = 1 << SAS_DETAIL_ZOOM;
-    const double tileWidth = 2.0 * M_PI * EARTH_R * std::cos(latitude * M_PI / 180.0) / count;
-    const int radius = imagerySpan > tileWidth * (sasDetailRadius == 2 ? 1.8 : 2.5) ? 2 : 1;
-    if (cx == sasDetailX && cy == sasDetailY && radius == sasDetailRadius)
+    const int count = 1 << zoom;
+    const double tileWidth = circumference / count;
+    const int radius = sasCache && imagerySpan > tileWidth * (detailRadius == 2 ? 1.8 : 2.5) ? 2 : 1;
+    if (cx == detailX && cy == detailY && zoom == detailZoom && radius == detailRadius)
         return;
-    sasDetailX = cx;
-    sasDetailY = cy;
-    sasDetailRadius = radius;
-    const int parentShift = SAS_DETAIL_ZOOM - levels[0].zoom;
-    sasDetailQueue.clear();
-    QVector<QPair<int, qint64>> retained;
-    for (auto it = sasDetails.begin(); it != sasDetails.end();) {
-        const int separation = std::abs(it->x - cx);
-        const int dx = qMin(separation, count - separation), dy = std::abs(it->y - cy);
-        if (dx <= radius && dy <= radius) {
+    detailX = cx;
+    detailY = cy;
+    detailZoom = zoom;
+    detailRadius = radius;
+    detailQueue.clear();
+
+    const bool requestDetail = zoom >= firstDetailZoom;
+    QVector<QPair<double, qint64>> retained;
+    for (auto it = rasterDetails.begin(); it != rasterDetails.end();) {
+        const double scale = std::ldexp(1.0, zoom - it->zoom);
+        const double dx = std::abs(std::remainder((it->x + 0.5) * scale - (cx + 0.5), double(count)));
+        const double dy = std::abs((it->y + 0.5) * scale - (cy + 0.5));
+        const int parentShift = it->zoom - levels[0].zoom;
+        if (requestDetail && it->zoom == zoom && dx <= radius + 0.5 && std::abs(it->y - cy) <= radius) {
             ++it;
         } else if ((it->texture || !it->image.isNull()) &&
                    levels[0].tiles.contains(key(it->x >> parentShift, it->y >> parentShift))) {
             retained.append({dx * dx + dy * dy, it.key()});
             ++it;
         } else {
-            releaseSasDetail(*it);
-            it = sasDetails.erase(it);
+            releaseRasterDetail(*it);
+            it = rasterDetails.erase(it);
         }
     }
-    // Previously loaded detail still covers part of the view when the focus moves.
+    // Keep loaded imagery across zoom steps until the newly requested patches arrive.
     std::sort(retained.begin(), retained.end());
     const int side = 1 + 2 * radius;
-    const int retain = qMin(SAS_RETAINED_TILES, SAS_DETAIL_TILE_LIMIT - side * side);
+    const int retain = qMin(RETAINED_DETAIL_TILES, DETAIL_TILE_LIMIT - side * side);
     for (int i = retain; i < retained.size(); ++i)
-        releaseSasDetail(sasDetails.take(retained[i].second));
+        releaseRasterDetail(rasterDetails.take(retained[i].second));
+    if (!requestDetail)
+        return;
+
     QVector<QPoint> offsets;
     for (int y = -radius; y <= radius; ++y)
         for (int x = -radius; x <= radius; ++x)
@@ -431,54 +448,82 @@ void TerrainStreamer::updateSasDetail(double latitude, double longitude, double 
         const int y = cy + offset.y();
         if (y < 0 || y >= count)
             continue;
-        const auto k = key(x, y);
-        auto it = sasDetails.find(k);
-        if (it == sasDetails.end()) {
-            SasDetail detail{};
+        // Ordering by zoom paints finer imagery over retained coarse imagery.
+        const qint64 k = (qint64(zoom) << 40) | (qint64(x) << 20) | y;
+        auto it = rasterDetails.find(k);
+        if (it == rasterDetails.end()) {
+            RasterDetail detail{};
+            detail.zoom = zoom;
             detail.x = x;
             detail.y = y;
             detail.serial = ++nextTileSerial;
-            it = sasDetails.insert(k, detail);
+            it = rasterDetails.insert(k, detail);
         }
         if (!it->requested)
-            sasDetailQueue.append(k);
+            detailQueue.append(k);
     }
-    pumpSasDetail();
+    pumpRasterDetail();
 }
 
-void TerrainStreamer::pumpSasDetail()
+void TerrainStreamer::pumpRasterDetail()
 {
-    while (imageryEnabled && sasDetailInFlight < SAS_DETAIL_WORKERS && !sasDetailQueue.isEmpty()) {
-        const auto k = sasDetailQueue.takeFirst();
-        auto it = sasDetails.find(k);
-        if (it == sasDetails.end())
+    while (imageryEnabled && detailInFlight < DETAIL_WORKERS && !detailQueue.isEmpty()) {
+        const auto k = detailQueue.takeFirst();
+        auto it = rasterDetails.find(k);
+        if (it == rasterDetails.end())
             continue;
         it->requested = true;
-        ++sasDetailInFlight;
+        ++detailInFlight;
+        auto source = overviewTile(it->zoom, it->x, it->y, true);
+        if (visualVarTiles.usesSasCache()) {
+            source.read = [cache = visualVarTiles, x = it->x, y = it->y] {
+                return cache.loadDetail(SAS_DETAIL_ZOOM, x, y);
+            };
+            source.url.clear();
+        }
         auto *worker = new QFutureWatcher<QImage>(this);
-        connect(worker, &QFutureWatcher<QImage>::finished, this, [this, worker, k, serial = it->serial] {
-            auto it = sasDetails.find(k);
-            if (it != sasDetails.end() && it->serial == serial) {
-                it->image = worker->result();
-                if (!it->image.isNull()) {
-                    auto &near = levels[0];
-                    const int shift = SAS_DETAIL_ZOOM - near.zoom;
-                    const auto parent = near.tiles.find(key(it->x >> shift, it->y >> shift));
-                    if (parent != near.tiles.end() && parent->g == 0)
-                        buildTile(*parent, {});
-                }
-            }
+        connect(worker, &QFutureWatcher<QImage>::finished, this, [this, worker, k, serial = it->serial, source] {
+            const QImage image = worker->result();
             worker->deleteLater();
-            --sasDetailInFlight;
-            pumpSasDetail();
+            const auto tile = rasterDetails.find(k);
+            const bool current = tile != rasterDetails.end() && tile->serial == serial;
+            if (current && !imageryEnabled && image.isNull())
+                tile->requested = false;
+            if (!current || !imageryEnabled || !image.isNull() || source.url.isEmpty()) {
+                finishRasterDetail(k, serial, image);
+                return;
+            }
+            QNetworkRequest request{QUrl(source.url)};
+            request.setTransferTimeout(5000);
+            request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+            request.setRawHeader("User-Agent", "3DWorld terrain streamer");
+            auto *reply = manager->get(request);
+            reply->setProperty("rasterDetail", true);
+            reply->setProperty("key", k);
+            reply->setProperty("serial", serial);
+            reply->setProperty("path", source.cachePath);
         });
-        worker->setFuture(QtConcurrent::run([source = visualVarTiles, x = it->x, y = it->y] {
-            return source.loadDetail(SAS_DETAIL_ZOOM, x, y);
-        }));
+        worker->setFuture(QtConcurrent::run(source.read));
     }
 }
 
-void TerrainStreamer::releaseSasDetail(const SasDetail &tile)
+void TerrainStreamer::finishRasterDetail(qint64 k, quint64 serial, const QImage &image)
+{
+    auto it = rasterDetails.find(k);
+    if (it != rasterDetails.end() && it->serial == serial && !image.isNull()) {
+        it->image = image;
+        auto &near = levels[0];
+        const int shift = it->zoom - near.zoom;
+        const auto parent = near.tiles.find(key(it->x >> shift, it->y >> shift));
+        if (parent != near.tiles.end() && parent->g == 0)
+            buildTile(*parent, {});
+    }
+    --detailInFlight;
+    pumpRasterDetail();
+    pump();
+}
+
+void TerrainStreamer::releaseRasterDetail(const RasterDetail &tile)
 {
     if (tile.geometry)
         deadLists.append(tile.geometry);
@@ -683,6 +728,19 @@ void TerrainStreamer::requestTile(const TRequest &r, const TTile &tile, const QS
 void TerrainStreamer::replyFinished(QNetworkReply *reply)
 {
     reply->deleteLater();
+    if (reply->property("rasterDetail").toBool()) {
+        const QByteArray data = reply->error() == QNetworkReply::NoError ? reply->readAll() : QByteArray();
+        const QImage image = QImage::fromData(data);
+        const QString path = reply->property("path").toString();
+        if (!image.isNull()) {
+            QDir().mkpath(QFileInfo(path).path());
+            QSaveFile file(path);
+            if (file.open(QIODevice::WriteOnly) && file.write(data) == data.size())
+                file.commit();
+        }
+        finishRasterDetail(reply->property("key").toLongLong(), reply->property("serial").toULongLong(), image);
+        return;
+    }
     inFlight--;
     const int levelIndex = reply->property("level").toInt();
     const qint64 k = reply->property("key").toLongLong();
@@ -996,12 +1054,11 @@ void TerrainStreamer::drawTile(TTile &tile, const QSet<qint64> *covered, int &co
     }
 }
 
-void TerrainStreamer::drawSasDetail(int &compileBudget)
+void TerrainStreamer::drawRasterDetail(int &compileBudget)
 {
-    if (!imageryEnabled || sasDetails.isEmpty())
+    if (!imageryEnabled || rasterDetails.isEmpty())
         return;
     const auto &near = levels[0];
-    const int subdivisions = 1 << (SAS_DETAIL_ZOOM - near.zoom);
     glPushAttrib(GL_ENABLE_BIT | GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_TEXTURE_BIT | GL_POLYGON_BIT);
     glEnable(GL_TEXTURE_2D);
     glEnable(GL_ALPHA_TEST);
@@ -1010,9 +1067,10 @@ void TerrainStreamer::drawSasDetail(int &compileBudget)
     glPolygonOffset(-1.0f, -1.0f);
     glDepthMask(GL_FALSE);
     glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
-    for (auto &detail : sasDetails) {
+    for (auto &detail : rasterDetails) {
         if (!detail.texture && detail.image.isNull())
             continue;
+        const int subdivisions = 1 << (detail.zoom - near.zoom);
         const auto terrain = near.tiles.constFind(key(detail.x / subdivisions, detail.y / subdivisions));
         if (terrain == near.tiles.cend() || terrain->listColor.isEmpty())
             continue;
@@ -1061,5 +1119,5 @@ void TerrainStreamer::draw()
     // дальний слой - только там, где нет ближних тайлов
     for(auto it = levels[1].tiles.begin(); it != levels[1].tiles.end(); ++it)
         drawTile(*it, &drawnNear, budget);
-    drawSasDetail(budget);
+    drawRasterDetail(budget);
 }

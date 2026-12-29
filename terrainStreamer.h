@@ -5,6 +5,7 @@
 #include <QHash>
 #include <QImage>
 #include <QList>
+#include <QMap>
 #include <QPointF>
 #include <QSet>
 #include <QString>
@@ -71,7 +72,8 @@ public:
     float waterFraction() const;
     //! кол-во загруженных и ожидаемых тайлов
     int readyCount() const;
-    int pendingCount() const {return inFlight + heightQueue.size() + imageQueue.size();}
+    int pendingCount() const {return inFlight + detailInFlight + heightQueue.size() + imageQueue.size()
+        + (imageryEnabled ? detailQueue.size() : 0);}
     //! есть ли на экране тайлы со снимками
     bool hasImagery() const;
 signals:
@@ -123,8 +125,8 @@ private:
     struct ProjectedVertex {
         QVector3D point, normal, skirt;
     };
-    struct SasDetail {
-        int x, y;
+    struct RasterDetail {
+        int zoom, x, y;
         quint64 serial;
         quint64 geometryVersion = 0;
         bool requested = false;
@@ -150,10 +152,11 @@ private:
     void buildTile(TTile &tile, const QImage &image, int sourceZoom = -1);
     //! часть снимка готова
     void imagePart(TTile &tile, int part, const QImage &image);
-    void updateSasDetail(double latitude, double longitude, double imagerySpan);
-    void pumpSasDetail();
-    void drawSasDetail(int &compileBudget);
-    void releaseSasDetail(const SasDetail &tile);
+    void updateRasterDetail(double latitude, double longitude, double imagerySpan);
+    void pumpRasterDetail();
+    void finishRasterDetail(qint64 key, quint64 serial, const QImage &image);
+    void drawRasterDetail(int &compileBudget);
+    void releaseRasterDetail(const RasterDetail &tile);
     ProjectedVertex projectVertex(const float *p, double cs, double sn) const;
     //! компиляция блока сетки [i0;i1] x [j0;j1]
     GLuint compileRegion(const TTile &tile, const QVector<ProjectedVertex> &projected,
@@ -169,9 +172,9 @@ private:
     QVector<TLevel> levels;
     QList<TRequest> heightQueue;
     QList<TRequest> imageQueue;
-    QHash<qint64, SasDetail> sasDetails;
-    QList<qint64> sasDetailQueue;
-    int sasDetailX = -1, sasDetailY = -1, sasDetailRadius = 1, sasDetailInFlight = 0;
+    QMap<qint64, RasterDetail> rasterDetails;
+    QList<qint64> detailQueue;
+    int detailX = -1, detailY = -1, detailZoom = -1, detailRadius = 1, detailInFlight = 0;
     QVector<GLuint> deadLists;
     QVector<GLuint> deadTextures;
     int inFlight;

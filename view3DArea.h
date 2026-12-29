@@ -14,6 +14,7 @@
 #include <QOpenGLFunctions>
 #include <QFileDialog>
 #include <math.h>
+#include <optional>
 #include <QOpenGLFunctions_3_2_Compatibility>
 
 #include "view3DTerrain.h"
@@ -235,8 +236,11 @@ private:
     int cameraToObjIndex;
     //! идентификатор объекта, к которому привязана камера (-1 - нет)
     int cameraObjId;
+    bool autoFollowFirstNpuPosition = true;
     QPointF cameraDragPosition;
     qglviewer::Quaternion followCameraRotation;
+    qglviewer::Vec followCameraTravel;
+    QPoint terrainCursor{-1, -1};
     void rotateCamera(const QPointF &delta);
     //! удаление объектов без данных через, с (0 - не удалять)
     int staleTimeoutSec;
@@ -335,14 +339,14 @@ private:
     bool regionalFramePending = false;
     bool drawingRegionalFrame = false;
     bool regionalZoomActive = false;
-    bool globeAfterFollowZoom = false;
-    bool exponentialFollowZoom = false;
     float followZoomStart = 1.0f, followZoomEnd = 1.0f;
     float regionalZoomFactor = 1.0f;
     glm::vec3 regionalFollowOffset;
+    qglviewer::Vec regionalFollowTravel;
     qglviewer::Vec regionalFreeOffset;
     QVariantAnimation followZoom_;
     void captureRegionalFrame(float factor);
+    void viewGlobeRegion(double latitude, double longitude, const QPointF &cursor, float factor);
     void followObjectFromGlobe();
     void finishGlobeApproach();
     void showGlobe();
@@ -350,9 +354,9 @@ private:
     void restoreLocalView();
     void updateGlobePosition(bool center = false);
     void refreshGlobeTiles();
-    void zoomFreeCamera(float factor);
-    void zoomFollowCamera(float factor);
-    void animateFollowDistance(float target, int duration, bool exponential);
+    void zoomAt(const QPoint &pixel, double factor);
+    void animateFollowDistance(float target);
+    std::optional<double> terrainRayDistance(const qglviewer::Vec &origin, const qglviewer::Vec &direction) const;
     //! подгрузка рельефа вокруг камеры по ходу полета
     TerrainStreamer *streamer;
     TerrainElevationService *terrainQueries = nullptr;

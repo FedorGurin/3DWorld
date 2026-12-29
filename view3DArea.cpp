@@ -209,16 +209,10 @@ view3DArea::view3DArea():QGLViewer()
             return;
         const float distance = glm::length(vecCameraInTargetSystem);
         const float t = value.toFloat();
-        const float target = exponentialFollowZoom
-            ? followZoomStart * std::pow(followZoomEnd / followZoomStart, t)
-            : followZoomStart + (followZoomEnd - followZoomStart) * t;
+        const float target = followZoomStart * std::pow(followZoomEnd / followZoomStart, t);
         if (distance > 0.0f)
             vecCameraInTargetSystem *= target / distance;
         update();
-    });
-    connect(&followZoom_, &QVariantAnimation::finished, this, [this] {
-        if (globeAfterFollowZoom && cameraToThisObj)
-            openGlobe(true);
     });
 
     const QSettings mapSettings(QStringLiteral("3DWorld"), QStringLiteral("3DWorld"));
@@ -531,7 +525,8 @@ void view3DArea::receiveNpuPosition(qint64 nowMs)
             streamer->setOrigin(lat, lon);
             if (!localTerrainMapSelected)
                 startTerrainStreaming(lat, lon);
-            cameraObjId = aircraft.id;
+            if (autoFollowFirstNpuPosition)
+                cameraObjId = aircraft.id;
         }
     } else if (npuTelemetry.hasPosition() && !npuTelemetry.isCurrent(nowMs)) {
         net.removeObject(NpuTelemetry::aircraftId);
@@ -1915,6 +1910,7 @@ void view3DArea::openGlobe(bool fromRegionalZoom)
         connect(globe, &FullereneGlobe::localViewRequested, this, &view3DArea::restoreLocalView);
         connect(globe, &FullereneGlobe::skyTimeShiftRequested, this, &view3DArea::shiftSkyTime);
         connect(globe, &FullereneGlobe::regionalScaleChanged, this, &view3DArea::captureRegionalFrame);
+        connect(globe, &FullereneGlobe::regionalTargetRequested, this, &view3DArea::viewGlobeRegion);
         connect(globe, &FullereneGlobe::followObjectRequested, this, &view3DArea::followObjectFromGlobe);
         connect(globe, &FullereneGlobe::objectApproachFinished, this, &view3DArea::finishGlobeApproach);
     } else if (globe->isVisible()) {
@@ -1925,6 +1921,7 @@ void view3DArea::openGlobe(bool fromRegionalZoom)
     regionalZoomActive = fromRegionalZoom;
     regionalZoomFactor = 1.0f;
     regionalFollowOffset = vecCameraInTargetSystem;
+    regionalFollowTravel = followCameraTravel;
     regionalFreeOffset = camera()->position() - camera()->pivotPoint();
     cameraToObject();
     const QImage regionalFrame = grabFramebuffer();
@@ -1954,15 +1951,45 @@ void view3DArea::captureRegionalFrame(float factor)
         regionalFramePending = false;
         if (!regionalZoomActive || !globe->isVisible() || !globe->regionalFrameVisible())
             return;
-        if (cameraToThisObj)
+        if (cameraToThisObj) {
             vecCameraInTargetSystem = regionalFollowOffset * regionalZoomFactor;
-        else
+            followCameraTravel = regionalFollowTravel * regionalZoomFactor;
+        } else
             camera()->setPosition(camera()->pivotPoint() + regionalFreeOffset * regionalZoomFactor);
         drawingRegionalFrame = true;
         const QImage frame = grabFramebuffer();
         drawingRegionalFrame = false;
         globe->updateRegionalFrame(frame);
     });
+}
+
+void view3DArea::viewGlobeRegion(double latitude, double longitude, const QPointF &cursor, float factor)
+{
+    setCameraToObject(-1);
+    cameraUp = false;
+    Camera *view = camera();
+    const Vec chart = worldProjection.chartCoordinates(latitude, longitude);
+    const Vec point = worldProjection.project(Vec(chart.x, groundSurface(chart.x, chart.z), chart.z));
+    const Vec up = worldProjection.rotate(chart.x, chart.z, Vec(0, 1, 0));
+    Quaternion orientation;
+    orientation.setFromRotatedBasis(worldProjection.rotate(chart.x, chart.z, Vec(0, 0, 1)),
+                                    worldProjection.rotate(chart.x, chart.z, Vec(1, 0, 0)), up);
+    view->setOrientation(orientation);
+    view->setPosition(point + up * globeDistance);
+    view->setPivotPoint(point);
+
+    terrainCursor = QPoint(qRound(cursor.x() * width()), qRound(cursor.y() * height()));
+    Vec origin, direction;
+    view->convertClickToLine(terrainCursor, origin, direction);
+    regionalFreeOffset = view->position() - origin + direction * (globeDistance / (direction * up));
+    regionalZoomActive = true;
+    regionalZoomFactor = factor;
+    view->setPosition(point + regionalFreeOffset * factor);
+
+    drawingRegionalFrame = true;
+    const QImage frame = grabFramebuffer();
+    drawingRegionalFrame = false;
+    globe->updateRegionalFrame(frame);
 }
 
 void view3DArea::followObjectFromGlobe()
@@ -1977,6 +2004,7 @@ void view3DArea::followObjectFromGlobe()
     const auto location = worldProjection.geographic(object.cg_x, object.cg_z);
     regionalZoomActive = true;
     regionalZoomFactor = 1.0f;
+    regionalFollowTravel = {};
     const glm::vec3 chase = object.code == NpuTelemetry::aircraftModelCode
         ? glm::vec3(-23.0f, 8.0f, 20.0f) : glm::vec3(-1500.0f, 100.0f, 0.0f);
     regionalFollowOffset = glm::normalize(chase) * float(globeDistance);
@@ -1996,8 +2024,7 @@ void view3DArea::finishGlobeApproach()
         return;
     const float destination = cameraToThisObj->code == NpuTelemetry::aircraftModelCode
         ? glm::length(glm::vec3(-23.0f, 8.0f, 20.0f)) : glm::length(glm::vec3(-1500.0f, 100.0f, 0.0f));
-    globeAfterFollowZoom = false;
-    animateFollowDistance(destination, 1650, true);
+    animateFollowDistance(destination);
 }
 
 void view3DArea::restoreLocalView()
@@ -2005,6 +2032,7 @@ void view3DArea::restoreLocalView()
     globe->hide();
     if (regionalZoomActive) {
         vecCameraInTargetSystem = regionalFollowOffset;
+        followCameraTravel = regionalFollowTravel;
         if (!cameraToThisObj)
             camera()->setPosition(camera()->pivotPoint() + regionalFreeOffset);
     }
@@ -2043,37 +2071,97 @@ void view3DArea::resizeEvent(QResizeEvent *event)
         globe->setGeometry(rect());
 }
 
-void view3DArea::zoomFollowCamera(float factor)
-{
-    const float previousTarget = followZoom_.state() == QAbstractAnimation::Running && !exponentialFollowZoom
-        ? followZoomEnd : glm::length(vecCameraInTargetSystem);
-    const float requested = previousTarget * factor;
-    globeAfterFollowZoom = factor > 1.0f && requested >= globeDistance;
-    animateFollowDistance(qBound(12.0f, requested, float(globeDistance)), 175, false);
-}
-
-void view3DArea::animateFollowDistance(float target, int duration, bool exponential)
+void view3DArea::animateFollowDistance(float target)
 {
     followZoom_.stop();
     if (glm::length(vecCameraInTargetSystem) == 0.0f)
         vecCameraInTargetSystem = glm::vec3(-12.0f, 0, 0);
     followZoomStart = glm::length(vecCameraInTargetSystem);
     followZoomEnd = target;
-    exponentialFollowZoom = exponential;
-    followZoom_.setDuration(duration);
-    followZoom_.setEasingCurve(exponential ? QEasingCurve::InOutSine : QEasingCurve::OutCubic);
+    followZoom_.setDuration(1650);
+    followZoom_.setEasingCurve(QEasingCurve::InOutSine);
     followZoom_.start();
 }
 
-void view3DArea::zoomFreeCamera(float factor)
+std::optional<double> view3DArea::terrainRayDistance(const Vec &origin, const Vec &direction) const
 {
-    const Vec pivot = camera()->pivotPoint();
-    const Vec offset = camera()->position() - pivot;
-    const double distance = offset.norm();
-    const Vec direction = distance > 0.0 ? offset / distance : -camera()->viewDirection();
-    const double requested = qMax(1.0, distance) * factor;
-    camera()->setPosition(pivot + direction * qBound(1.0, requested, globeDistance));
-    if (factor > 1.0f && requested >= globeDistance)
+    if (!terra)
+        return std::nullopt;
+
+    const Vec fromCenter = origin + Vec(0.0, FullereneGrid::earthRadius, 0.0);
+    const double towardCenter = -(fromCenter * direction);
+    if (towardCenter <= 0.0)
+        return std::nullopt;
+
+    double elevation = backgroundElevation();
+    std::optional<double> distance;
+    // Start with the reference sphere and refine the intersection with the loaded DEM.
+    for (int i = 0; i < 3; ++i) {
+        const double radius = FullereneGrid::earthRadius + elevation;
+        const double discriminant = towardCenter * towardCenter + radius * radius - fromCenter.squaredNorm();
+        if (discriminant < 0.0)
+            break;
+        distance = qMax(0.0, towardCenter - std::sqrt(discriminant));
+        const Vec hit = worldProjection.unproject(origin + direction * *distance);
+        bool hasElevation;
+        const double height = groundSurface(hit.x, hit.z, &hasElevation);
+        if (!hasElevation || std::abs(height - elevation) < 0.5)
+            break;
+        elevation = height;
+    }
+    return distance;
+}
+
+void view3DArea::zoomAt(const QPoint &pixel, double factor)
+{
+    followZoom_.stop();
+    terrainCursor = pixel;
+    Camera *view = camera();
+    const Vec eye = view->position(), forward = view->viewDirection(), pivot = view->pivotPoint();
+    Vec origin, ray;
+    view->convertClickToLine(pixel, origin, ray);
+    const bool orthographic = view->type() == Camera::ORTHOGRAPHIC;
+    const auto ground = terrainRayDistance(origin, ray);
+    double depth = std::abs((pivot - eye) * forward) / (ray * forward);
+    double minimumDepth = 1.0;
+    if (cameraToThisObj) {
+        const auto &object = *cameraToThisObj;
+        const Vec relative = worldProjection.project(Vec(object.cg_x, object.cg_y, object.cg_z)) - origin;
+        const double along = relative * ray;
+        const double distanceToRay = (relative - along * ray).norm();
+        const auto *model = findObjByCode(object.code);
+        const double radius = model ? qMax(12.0, double(model->radius * model->scale)) : 12.0;
+        if (along > 0.0 && distanceToRay < radius) {
+            depth = along;
+            minimumDepth = radius;
+        } else {
+            depth = ground.value_or(relative.norm());
+        }
+    } else if (ground && !orthographic) {
+        depth = *ground;
+    }
+    depth = qMax(1.0, depth);
+
+    const bool toGlobe = factor > 1.0f && (depth * factor >= globeDistance ||
+        (!cameraToThisObj && (pivot - eye).norm() >= globeDistance));
+    const double wanted = factor > 1.0f ? qMin(depth * factor, qMax(depth, globeDistance))
+                                        : qMax(minimumDepth, depth * factor);
+    double travel = factor < 1.0f ? qMax(0.0, depth - wanted) : depth - wanted;
+    if (travel > 0.0 && ground)
+        travel = qMin(travel, qMax(0.0, *ground - 1.0));
+    if (travel < 0.0) {
+        if (const auto behind = terrainRayDistance(origin, -ray))
+            travel = qMax(travel, -qMax(0.0, *behind - 1.0));
+    }
+    const Vec anchor = origin + depth * ray;
+    const Vec shift = travel * ray + (orthographic ? (origin - eye) * (travel / depth) : Vec());
+    const Vec newEye = eye + shift;
+    if (cameraToThisObj)
+        followCameraTravel += worldProjection.unproject(newEye) - worldProjection.unproject(eye);
+    else if (!orthographic)
+        view->setPivotPoint(anchor);
+    view->setPosition(newEye);
+    if (toGlobe)
         openGlobe(true);
     update();
 }
@@ -2082,18 +2170,19 @@ void view3DArea::wheelEvent(QWheelEvent *event)
 {
     const int delta = event->angleDelta().y();
     const auto modifiers = event->modifiers();
-    const bool freeZoom = !mouseGrabber() && wheelAction(Qt::Key(0), modifiers) == ZOOM
+    const bool zoom = !mouseGrabber() && wheelAction(Qt::Key(0), modifiers) == ZOOM
         && wheelHandler(Qt::Key(0), modifiers) == CAMERA;
-    if (delta == 0 || (!cameraToThisObj && !freeZoom)) {
+    if (delta == 0 || (!cameraToThisObj && !zoom)) {
         QGLViewer::wheelEvent(event);
         return;
     }
 
-    const float factor = std::pow(1.25f, -delta / 120.0f);
-    if (cameraToThisObj)
-        zoomFollowCamera(factor);
-    else
-        zoomFreeCamera(factor);
+#if QT_VERSION >= QT_VERSION_CHECK(5, 14, 0)
+    const QPoint pixel = event->position().toPoint();
+#else
+    const QPoint pixel = event->pos();
+#endif
+    zoomAt(pixel, std::pow(1.25, -delta / 120.0));
     event->accept();
 }
 
@@ -2107,6 +2196,7 @@ void view3DArea::shiftSkyTime(int pixels)
 
 void view3DArea::rotateCamera(const QPointF &delta)
 {
+    terrainCursor = {-1, -1};
     Camera *view = camera();
     const double sensitivity = view->frame()->rotationSensitivity();
     const double yaw = -sensitivity * delta.x() * view->horizontalFieldOfView() / view->screenWidth();
@@ -2361,11 +2451,22 @@ void view3DArea::drawTerra()
 
     if(terrainStreaming == true)
     {
-        // Keep the followed area in memory when the camera moves away toward the globe.
-        const Vec chart = cameraToThisObj ? Vec(cameraToThisObj->cg_x, cameraToThisObj->cg_y, cameraToThisObj->cg_z)
-                                          : sceneCameraChart;
+        Vec origin, ray;
+        const bool cursorZoom = rect().contains(terrainCursor);
+        camera()->convertClickToLine(cursorZoom ? terrainCursor : rect().center(), origin, ray);
+        Vec chart = sceneCameraChart;
+        double span = terrainFootprint;
+        if (const auto distance = terrainRayDistance(origin, ray)) {
+            // Aiming with the cursor takes precedence over the ordinary coverage around the camera.
+            const double focusDistance = cursorZoom ? *distance : qMin(*distance, 40000.0);
+            chart = worldProjection.unproject(origin + ray * focusDistance);
+            if (camera()->type() == Camera::PERSPECTIVE) {
+                const double fov = qMax(camera()->fieldOfView(), camera()->horizontalFieldOfView());
+                span = 2.0 * std::tan(fov / 2.0) * *distance;
+            }
+        }
         const Vec focus = terrainCoordinates(chart, rotMap, offsetMapX, offsetMapZ);
-        streamer->update(focus.x, focus.z, terrainFootprint);
+        streamer->update(focus.x, focus.z, span);
         streamer->draw();
         // земля за подгруженной областью
         const bool isWater = streamer->waterFraction() > 0.5f;
@@ -2668,15 +2769,6 @@ void view3DArea::keyReleaseEvent(QKeyEvent *e)
         case Qt::Key_D:     {vecCameraInTargetSystem.z+=step;    break;}
         case Qt::Key_W:     {vecCameraInTargetSystem.y-=step;    break;}
         case Qt::Key_S:     {vecCameraInTargetSystem.y+=step;    break;}
-        case Qt::Key_Plus:
-            if (cameraToThisObj)
-                zoomFollowCamera(0.8f);
-            break;
-        case Qt::Key_Minus:
-            if (cameraToThisObj)
-                zoomFollowCamera(1.25f);
-            break;
-
         default:{QGLViewer::keyReleaseEvent(e);}
     };
 
@@ -2685,8 +2777,8 @@ void view3DArea::keyPressEvent(QKeyEvent *e)
 {
     switch (e->key())
     {
-    case Qt::Key_Plus : {if (!cameraToThisObj) zoomFreeCamera(0.8f); break;}
-    case Qt::Key_Minus: {if (!cameraToThisObj) zoomFreeCamera(1.25f); break;}
+    case Qt::Key_Plus : {zoomAt(rect().center(), 0.8); break;}
+    case Qt::Key_Minus: {zoomAt(rect().center(), 1.25); break;}
     case Qt::Key_A:     {break;}
     case Qt::Key_0    : {setCameraToObject(-1);break;}
     case Qt::Key_1:
@@ -2705,6 +2797,7 @@ void view3DArea::keyPressEvent(QKeyEvent *e)
     case Qt::Key_9    : {setCameraToObject(8);break;}
     case Qt::Key_Insert:
         followCameraRotation = {};
+        followCameraTravel = {};
         cameraToBack = true;
         break;
     // управление воспроизведением записи
@@ -2765,6 +2858,7 @@ void view3DArea::keyPressEvent(QKeyEvent *e)
     case Qt::Key_U:
     {
         followCameraRotation = {};
+        followCameraTravel = {};
         if(cameraUp==false)
         {
             cameraUp=true;
@@ -2838,6 +2932,7 @@ void view3DArea::keyPressEvent(QKeyEvent *e)
         dteta_camera=0.0;
         dgamma_camera=0.0;
         followCameraRotation = {};
+        followCameraTravel = {};
 
         vecCameraInTargetSystem=glm::vec3(-1500,100,0);
 
@@ -2887,13 +2982,19 @@ void view3DArea::setCameraToObject(int num)
 {
     cameraToBack=false;
     followCameraRotation = {};
+    followCameraTravel = {};
+    terrainCursor = {-1, -1};
+    followZoom_.stop();
     // камера привязывается к идентификатору объекта: номер объекта в списке
     // меняется при удалении "замолчавших" объектов
     QVector<TSendVehicleVisSimple> *list = net.getVehicleObj();
-    if(num >= 0 && num < list->size())
+    if (num >= 0 && num < list->size()) {
         cameraObjId = (*list)[num].id;
-    else
+    } else {
         cameraObjId = -1;
+        if (num < 0)
+            autoFollowFirstNpuPosition = false;
+    }
     refreshCameraObject();
 }
 void view3DArea::refreshCameraObject()
@@ -3016,7 +3117,8 @@ void view3DArea::cameraToObject()
     vecCameraInGeoSys=vec1+(vecInObj*glm::transpose(matr));
 
 
-    const Vec eye(vecCameraInGeoSys.x, vecCameraInGeoSys.y, vecCameraInGeoSys.z);
+    const Vec chaseEye(vecCameraInGeoSys.x, vecCameraInGeoSys.y, vecCameraInGeoSys.z);
+    const Vec eye = chaseEye + followCameraTravel;
     camera()->setPosition(worldProjection.project(eye));
     camera()->setPivotPoint(worldProjection.project(Vec(eye.x, 0.0, eye.z)));
 
@@ -3053,7 +3155,8 @@ void view3DArea::cameraToObject()
 
     if (levelChase) {
         camera()->setUpVector(worldProjection.rotate(vec1.x, vec1.z, Vec(0, 1, 0)));
-        camera()->lookAt(worldProjection.project(Vec(vec1.x, vec1.y, vec1.z)));
+        camera()->setViewDirection(worldProjection.project(Vec(vec1.x, vec1.y, vec1.z)) -
+                                   worldProjection.project(chaseEye));
         camera()->setOrientation(camera()->orientation() * followCameraRotation);
         return;
     }

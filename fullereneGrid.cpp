@@ -115,6 +115,12 @@ Geographic Projection::geographic(double north, double east) const
             std::remainder(qRadiansToDegrees(longitude_ + east / (earthRadius * cosLatitude_)), 360.0)};
 }
 
+qglviewer::Vec Projection::chartCoordinates(double latitude, double longitude) const
+{
+    return {(qDegreesToRadians(latitude) - latitude_) * earthRadius, 0.0,
+            std::remainder(qDegreesToRadians(longitude) - longitude_, 2.0 * M_PI) * earthRadius * cosLatitude_};
+}
+
 qglviewer::Vec Projection::project(const qglviewer::Vec &p) const
 {
     const auto surface = basis(qBound(-M_PI / 2.0, latitude_ + p.x / earthRadius, M_PI / 2.0),
