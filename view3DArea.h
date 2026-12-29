@@ -237,10 +237,13 @@ private:
     //! идентификатор объекта, к которому привязана камера (-1 - нет)
     int cameraObjId;
     bool autoFollowFirstNpuPosition = true;
+    Qt::MouseButton cameraDragButton = Qt::NoButton;
     QPointF cameraDragPosition;
     qglviewer::Quaternion followCameraRotation;
     qglviewer::Vec followCameraTravel;
     QPoint terrainCursor{-1, -1};
+    void moveCameraTo(const qglviewer::Vec &position);
+    void panCamera(const QPointF &delta);
     void rotateCamera(const QPointF &delta);
     //! удаление объектов без данных через, с (0 - не удалять)
     int staleTimeoutSec;

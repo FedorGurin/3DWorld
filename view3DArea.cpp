@@ -1918,6 +1918,7 @@ void view3DArea::openGlobe(bool fromRegionalZoom)
         return;
     }
     followZoom_.stop();
+    cameraDragButton = Qt::NoButton;
     regionalZoomActive = fromRegionalZoom;
     regionalZoomFactor = 1.0f;
     regionalFollowOffset = vecCameraInTargetSystem;
@@ -2155,12 +2156,9 @@ void view3DArea::zoomAt(const QPoint &pixel, double factor)
     }
     const Vec anchor = origin + depth * ray;
     const Vec shift = travel * ray + (orthographic ? (origin - eye) * (travel / depth) : Vec());
-    const Vec newEye = eye + shift;
-    if (cameraToThisObj)
-        followCameraTravel += worldProjection.unproject(newEye) - worldProjection.unproject(eye);
-    else if (!orthographic)
+    if (!cameraToThisObj && !orthographic)
         view->setPivotPoint(anchor);
-    view->setPosition(newEye);
+    moveCameraTo(eye + shift);
     if (toGlobe)
         openGlobe(true);
     update();
@@ -2194,6 +2192,43 @@ void view3DArea::shiftSkyTime(int pixels)
     setting->showAstronomicalTime(start.addSecs(qint64(pixels) * 60));
 }
 
+void view3DArea::moveCameraTo(const Vec &position)
+{
+    if (cameraToThisObj)
+        followCameraTravel += worldProjection.unproject(position) - worldProjection.unproject(camera()->position());
+    camera()->setPosition(position);
+}
+
+void view3DArea::panCamera(const QPointF &delta)
+{
+    terrainCursor = {-1, -1};
+    Camera *view = camera();
+    const Vec eye = view->position(), pivot = view->pivotPoint();
+    double unitsPerPixelX, unitsPerPixelY;
+    if (view->type() == Camera::ORTHOGRAPHIC) {
+        GLdouble halfWidth, halfHeight;
+        view->getOrthoWidthHeight(halfWidth, halfHeight);
+        unitsPerPixelX = 2.0 * halfWidth / view->screenWidth();
+        unitsPerPixelY = 2.0 * halfHeight / view->screenHeight();
+    } else {
+        double depth = std::abs((pivot - eye) * view->viewDirection());
+        if (cameraToThisObj) {
+            const auto &object = *cameraToThisObj;
+            const Vec target = worldProjection.project(Vec(object.cg_x, object.cg_y, object.cg_z));
+            depth = (target - eye).norm();
+        }
+        unitsPerPixelX = unitsPerPixelY = 2.0 * qMax(1.0, depth) * std::tan(view->fieldOfView() / 2.0)
+                                       / view->screenHeight();
+    }
+
+    const Vec shift = view->frame()->translationSensitivity() *
+        (-delta.x() * unitsPerPixelX * view->rightVector() + delta.y() * unitsPerPixelY * view->upVector());
+    if (!cameraToThisObj)
+        view->frame()->setPivotPoint(pivot + shift);
+    moveCameraTo(eye + shift);
+    update();
+}
+
 void view3DArea::rotateCamera(const QPointF &delta)
 {
     terrainCursor = {-1, -1};
@@ -2224,8 +2259,13 @@ void view3DArea::mousePressEvent(QMouseEvent *event)
         event->accept();
         return;
     }
-    if (event->button() == Qt::LeftButton)
+    if (!mouseGrabber() && event->modifiers() == Qt::NoModifier &&
+        (event->button() == Qt::LeftButton || event->button() == Qt::RightButton)) {
+        cameraDragButton = event->button();
         cameraDragPosition = event->localPos();
+        event->accept();
+        return;
+    }
     QGLViewer::mousePressEvent(event);
 }
 
@@ -2239,13 +2279,18 @@ void view3DArea::mouseMoveEvent(QMouseEvent *event)
         return;
     }
     draggingSkyTime = false;
-    if ((event->buttons() & Qt::LeftButton) && !mouseGrabber() && camera()->frame()->currentMouseAction() == ROTATE) {
+    if (event->buttons() & cameraDragButton) {
         const QPointF position = event->localPos();
-        rotateCamera(position - cameraDragPosition);
+        const QPointF delta = position - cameraDragPosition;
         cameraDragPosition = position;
+        if (cameraDragButton == Qt::LeftButton)
+            panCamera(delta);
+        else
+            rotateCamera(delta);
         event->accept();
         return;
     }
+    cameraDragButton = Qt::NoButton;
     QGLViewer::mouseMoveEvent(event);
 }
 
@@ -2253,6 +2298,11 @@ void view3DArea::mouseReleaseEvent(QMouseEvent *event)
 {
     if (draggingSkyTime && event->button() == Qt::MiddleButton) {
         draggingSkyTime = false;
+        event->accept();
+        return;
+    }
+    if (event->button() == cameraDragButton) {
+        cameraDragButton = Qt::NoButton;
         event->accept();
         return;
     }
