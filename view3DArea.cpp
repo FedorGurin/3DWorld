@@ -35,9 +35,9 @@
 
 using namespace qglviewer;
 
-static constexpr double defaultNearCoefficient = 0.0001;
-
 namespace {
+constexpr double initialSceneRadius = 26000.0;
+constexpr double defaultNearCoefficient = 0.0001;
 constexpr double globeDistance = 180000.0;
 constexpr GLfloat propellerHubX = -1.88f;
 constexpr GLfloat propellerHubY = 2.035f;
@@ -234,7 +234,7 @@ view3DArea::view3DArea():QGLViewer()
     terrainListTex     = 0;
     terrainTextureVersion = -1;
     outerGroundColor[0] = 0.3f; outerGroundColor[1] = 0.5f; outerGroundColor[2] = 0.25f;
-    outerGroundHeight   = 0.0f;
+    outerGroundHeight   = -50.0f;
     curIdMan = 0;
     resize(800,600);
     cameraToThisObj = nullptr;
@@ -279,7 +279,6 @@ view3DArea::view3DArea():QGLViewer()
     grid    =  false    ;
     cameraUp=  false    ;
 
-    radiusScene     = 26000.0;
     globalTime      = 0.0;
     globalTimeDebug = 0.0;
     multTime        = 1.0;
@@ -687,7 +686,8 @@ void view3DArea::setDensityFog(double value)
 }
 void view3DArea::setSizeScene(double value)
 {
-    radiusScene=value;
+    minimumSceneRadius = value;
+    update();
 }
 void view3DArea::setFreq(int freq)
 {
@@ -891,14 +891,14 @@ void view3DArea::init()
     if(terrain->isRequested() == false)
         terrain->openTerrainMap("defaultTerrain.asc");
     this->setBackgroundColor(QColor(81,168,255));
-    setSceneRadius(radiusScene);
+    setSceneRadius(initialSceneRadius);
     //установить период анимации
     //setAnimationPeriod(PERIOD_ANIMATION);
     startAnimation();
     camera()->setFieldOfView(gradToRadian(45));
     camera()->setZNearCoefficient(defaultNearCoefficient);
     // начальное положение камеры: обзор сцены сверху-сбоку
-    camera()->setPosition(Vec(-radiusScene*0.6, radiusScene*0.4, radiusScene*0.6));
+    camera()->setPosition(Vec(-initialSceneRadius * 0.6, initialSceneRadius * 0.4, initialSceneRadius * 0.6));
     camera()->setUpVector(Vec(0.0, 1.0, 0.0));
     camera()->lookAt(Vec(0.0, 0.0, 0.0));
 
@@ -957,32 +957,62 @@ void view3DArea::paintGL()
             return;
     }
 
-    double d;
-    if(cameraToThisObj != nullptr)
-    {
-        const double altitude = qMax(0.0, cameraToThisObj->cg_y);
-        d = qMax(1000.0, 6371000.0 * atan(sqrt(altitude * (2 * 6371000.0 + altitude)) / 6371000.0));
-        if (drawingRegionalFrame)
-            d = qMax(d, 2.0 * globeDistance * regionalZoomFactor);
-        setSceneRadius(d);
-    }else
-    {
-        setSceneRadius(radiusScene);
-        d = radiusScene;
-    }
-    double nearCoefficient = defaultNearCoefficient;
-    if (cameraToThisObj && camera()->type() == qglviewer::Camera::PERSPECTIVE) {
-        const auto &object = *cameraToThisObj;
-        if (const auto *model = findObjByCode(object.code)) {
-            const double scale = model->scale * (dataFromTXTFile ? txtScale : 1.0f);
-            const Vec center = worldProjection.project(Vec(object.cg_x, object.cg_y, object.cg_z));
-            const double front = -camera()->cameraCoordinatesOf(center).z - model->radius * scale;
-            nearCoefficient = qMin(nearCoefficient, qMax(0.1, front * 0.5) /
-                                                  (camera()->zClippingCoefficient() * d));
-        }
-    }
-    camera()->setZNearCoefficient(nearCoefficient);
+    updateSceneBounds();
     QGLViewer::paintGL();
+}
+
+void view3DArea::updateSceneBounds()
+{
+    Camera *view = camera();
+    sceneCameraChart = worldProjection.unproject(view->position());
+    const double ground = groundSurface(sceneCameraChart.x, sceneCameraChart.z);
+    const double clearance = qMax(0.0, sceneCameraChart.y - ground);
+    const double background = terra ? backgroundElevation() : 0.0;
+    const double groundRadius = FullereneGrid::earthRadius + background;
+    const double height = qMax(0.0, sceneCameraChart.y - background);
+    sceneHorizon = std::sqrt(height * (2.0 * groundRadius + height));
+    const double horizonArc = groundRadius * std::atan2(sceneHorizon, groundRadius);
+
+    if (view->type() == Camera::ORTHOGRAPHIC) {
+        GLdouble halfWidth, halfHeight;
+        view->getOrthoWidthHeight(halfWidth, halfHeight);
+        terrainFootprint = 2.0 * qMax(halfWidth, halfHeight);
+    } else {
+        const double fov = qMax(view->fieldOfView(), view->horizontalFieldOfView());
+        terrainFootprint = 2.0 * std::tan(fov / 2.0) * clearance;
+    }
+
+    const Vec pivot = view->pivotPoint();
+    const Vec groundUnderCamera = worldProjection.project(Vec(sceneCameraChart.x, ground, sceneCameraChart.z));
+    if (view->sceneCenter() != groundUnderCamera) {
+        view->setSceneCenter(groundUnderCamera);
+        view->setPivotPoint(pivot);
+    }
+
+    const auto *object = cameraToThisObj;
+    const Vec target = object ? worldProjection.project(Vec(object->cg_x, object->cg_y, object->cg_z)) : pivot;
+    const double radius = std::max({1000.0, minimumSceneRadius, 1.10 * horizonArc, terrainFootprint * 0.5,
+                                    (view->position() - pivot).norm(), (view->position() - target).norm()});
+    if (radius != sceneRadius())
+        setSceneRadius(radius);
+
+    // Fit the far plane around the ground and the pivot. Keep the near plane close
+    // enough for the aircraft and nearby terrain even when the horizon is far away.
+    const double centerDepth = std::abs(view->cameraCoordinatesOf(groundUnderCamera).z);
+    const double farDepth = 1.10 * std::hypot(radius, height);
+    const double clipExtent = qMax(centerDepth + 1.0, farDepth - centerDepth);
+    view->setZClippingCoefficient(clipExtent / radius);
+    double nearDepth = qMin(defaultNearCoefficient * (centerDepth + clipExtent), qMax(0.1, clearance * 0.25));
+    const double targetDepth = -view->cameraCoordinatesOf(target).z;
+    if (object && view->type() == Camera::PERSPECTIVE) {
+        const auto *model = findObjByCode(object->code);
+        const double modelRadius = model ? model->radius * model->scale * (dataFromTXTFile ? txtScale : 1.0f) : 0.0;
+        if (targetDepth + modelRadius > 0.0)
+            nearDepth = qMin(nearDepth, qMax(0.1, (targetDepth - modelRadius) * 0.5));
+    } else {
+        nearDepth = qMin(nearDepth, qMax(0.1, targetDepth * 0.25));
+    }
+    view->setZNearCoefficient(nearDepth / clipExtent);
 }
 
 void view3DArea::updateWorldProjection()
@@ -1091,18 +1121,26 @@ void view3DArea::drawGrid(double d)
     glDisable(GL_LIGHTING);
     glColor3f(1.0f, 1.0f, 1.0f);
     constexpr int subdivisions = 24;
+    const double step = d / SIZE_GRID;
+    const double north = step * std::round(sceneCameraChart.x / step);
+    const double east = step * std::round(sceneCameraChart.z / step);
     for (int line = -SIZE_GRID; line <= SIZE_GRID; ++line) {
-        const double offset = d * line / SIZE_GRID;
+        const double offset = step * line;
         glBegin(GL_LINE_STRIP);
         for (int i = 0; i <= subdivisions; ++i)
-            emitProjected(Vec(d * (2.0 * i / subdivisions - 1.0), 1.0, offset));
+            emitProjected(Vec(north + d * (2.0 * i / subdivisions - 1.0), 1.0, east + offset));
         glEnd();
         glBegin(GL_LINE_STRIP);
         for (int i = 0; i <= subdivisions; ++i)
-            emitProjected(Vec(offset, 1.0, d * (2.0 * i / subdivisions - 1.0)));
+            emitProjected(Vec(north + offset, 1.0, east + d * (2.0 * i / subdivisions - 1.0)));
         glEnd();
     }
     glPopAttrib();
+}
+
+double view3DArea::backgroundElevation() const
+{
+    return terrainStreaming || terrain->loadCompleate ? outerGroundHeight : -50.0;
 }
 
 double view3DArea::groundSurface(double x, double z, bool *hasElevation) const
@@ -2027,21 +2065,36 @@ void view3DArea::animateFollowDistance(float target, int duration, bool exponent
     followZoom_.start();
 }
 
+void view3DArea::zoomFreeCamera(float factor)
+{
+    const Vec pivot = camera()->pivotPoint();
+    const Vec offset = camera()->position() - pivot;
+    const double distance = offset.norm();
+    const Vec direction = distance > 0.0 ? offset / distance : -camera()->viewDirection();
+    const double requested = qMax(1.0, distance) * factor;
+    camera()->setPosition(pivot + direction * qBound(1.0, requested, globeDistance));
+    if (factor > 1.0f && requested >= globeDistance)
+        openGlobe(true);
+    update();
+}
+
 void view3DArea::wheelEvent(QWheelEvent *event)
 {
     const int delta = event->angleDelta().y();
-    if (cameraToThisObj && delta != 0) {
-        zoomFollowCamera(std::pow(1.25f, -delta / 120.0f));
-        event->accept();
+    const auto modifiers = event->modifiers();
+    const bool freeZoom = !mouseGrabber() && wheelAction(Qt::Key(0), modifiers) == ZOOM
+        && wheelHandler(Qt::Key(0), modifiers) == CAMERA;
+    if (delta == 0 || (!cameraToThisObj && !freeZoom)) {
+        QGLViewer::wheelEvent(event);
         return;
     }
-    QGLViewer::wheelEvent(event);
-    const Vec pivot = camera()->pivotPoint();
-    const Vec offset = camera()->position() - pivot;
-    if (delta < 0 && offset.norm() >= globeDistance) {
-        camera()->setPosition(pivot + offset * (globeDistance / offset.norm()));
-        openGlobe(true);
-    }
+
+    const float factor = std::pow(1.25f, -delta / 120.0f);
+    if (cameraToThisObj)
+        zoomFollowCamera(factor);
+    else
+        zoomFreeCamera(factor);
+    event->accept();
 }
 
 void view3DArea::shiftSkyTime(int pixels)
@@ -2052,30 +2105,24 @@ void view3DArea::shiftSkyTime(int pixels)
     setting->showAstronomicalTime(start.addSecs(qint64(pixels) * 60));
 }
 
-void view3DArea::panCamera(const QPointF &delta)
+void view3DArea::rotateCamera(const QPointF &delta)
 {
-    Camera *viewCamera = camera();
-    double perPixelX, perPixelY;
-    if (viewCamera->type() == Camera::ORTHOGRAPHIC) {
-        GLdouble halfWidth, halfHeight;
-        viewCamera->getOrthoWidthHeight(halfWidth, halfHeight);
-        perPixelX = 2.0 * halfWidth / viewCamera->screenWidth();
-        perPixelY = 2.0 * halfHeight / viewCamera->screenHeight();
+    Camera *view = camera();
+    const double sensitivity = view->frame()->rotationSensitivity();
+    const double yaw = -sensitivity * delta.x() * view->horizontalFieldOfView() / view->screenWidth();
+    const double pitch = -sensitivity * delta.y() * view->fieldOfView() / view->screenHeight();
+    const Quaternion turn = Quaternion(Vec(0, 1, 0), yaw) * Quaternion(Vec(1, 0, 0), pitch);
+    const Quaternion orientation = view->orientation();
+    if (cameraToThisObj) {
+        followCameraRotation *= turn;
+        followCameraRotation.normalize();
     } else {
-        const double depth = cameraToThisObj ? glm::length(vecCameraInTargetSystem)
-            : std::abs(viewCamera->cameraCoordinatesOf(viewCamera->pivotPoint()).z);
-        perPixelX = perPixelY = 2.0 * std::tan(viewCamera->fieldOfView() / 2.0)
-            * qMax(1.0, depth) / viewCamera->screenHeight();
+        // Keep the zoom pivot at the same position relative to the camera frame.
+        const Vec eye = view->position();
+        const Vec pivot = orientation.inverseRotate(view->pivotPoint() - eye);
+        view->frame()->setPivotPoint(eye + (orientation * turn).rotate(pivot));
     }
-    const Vec displacement = viewCamera->frame()->translationSensitivity()
-        * (viewCamera->rightVector() * (-delta.x() * perPixelX) + viewCamera->upVector() * (delta.y() * perPixelY));
-    const Vec oldEye = viewCamera->position();
-    const Vec newEye = oldEye + displacement;
-    if (cameraToThisObj)
-        followCameraPan += worldProjection.unproject(newEye) - worldProjection.unproject(oldEye);
-    viewCamera->setPosition(newEye);
-    if (!cameraToThisObj)
-        viewCamera->setPivotPoint(viewCamera->pivotPoint() + displacement);
+    view->setOrientation(orientation * turn);
     update();
 }
 
@@ -2088,7 +2135,7 @@ void view3DArea::mousePressEvent(QMouseEvent *event)
         return;
     }
     if (event->button() == Qt::LeftButton)
-        cameraPanPosition = event->localPos();
+        cameraDragPosition = event->localPos();
     QGLViewer::mousePressEvent(event);
 }
 
@@ -2104,8 +2151,8 @@ void view3DArea::mouseMoveEvent(QMouseEvent *event)
     draggingSkyTime = false;
     if ((event->buttons() & Qt::LeftButton) && !mouseGrabber() && camera()->frame()->currentMouseAction() == ROTATE) {
         const QPointF position = event->localPos();
-        panCamera(position - cameraPanPosition);
-        cameraPanPosition = position;
+        rotateCamera(position - cameraDragPosition);
+        cameraDragPosition = position;
         event->accept();
         return;
     }
@@ -2228,13 +2275,14 @@ void view3DArea::drawStateLine(double sceneRange)
             details << tr("Двигатель  %1").arg(measure(rpm, 0, tr(" об/мин")));
         }
     }
+    if (info)
+        details << tr("Радиус сцены %1 м").arg(sceneRange, 0, 'f', 0);
     if (info && cameraToThisObj) {
         auto triple = [](const QString &label, double x, double y, double z) {
             return QStringLiteral("%1  %2 / %3 / %4").arg(label)
                 .arg(x, 0, 'f', 1).arg(y, 0, 'f', 1).arg(z, 0, 'f', 1);
         };
-        details << tr("Дальность сцены %1 м").arg(sceneRange, 0, 'f', 0)
-                << triple(tr("Курс / крен / тангаж"), curPsi, curGamma, curTeta)
+        details << triple(tr("Курс / крен / тангаж"), curPsi, curGamma, curTeta)
                 << triple(tr("Координаты X/Y/Z"), curX, curY, curZ)
                 << triple(tr("Скорость X/Y/Z"), curVx_g, curVy_g, curVz_g)
                 << triple(tr("Скорость в осях борта"), curVx_c, curVy_c, curVz_c)
@@ -2272,10 +2320,8 @@ void view3DArea::drawTerra()
     // (если туман не включен в настройках)
     if(sky == true && fog == false)
     {
-        const double h = qMax(100.0, double(camera()->position().y));
-        // дальность видимого горизонта для данной высоты
-        const double horizon = sqrt(2.0 * 6371000.0 * h);
-        const glm::vec3 hc = skyView.skyColor(0.0f, camera()->position().y);
+        const double horizon = qMax(35000.0, sceneHorizon);
+        const glm::vec3 hc = skyView.skyColor(0.0f, sceneCameraChart.y);
         const GLfloat hazeColor[4] = {hc.r, hc.g, hc.b, 1.0f};
         glEnable(GL_FOG);
         glFogi(GL_FOG_MODE, GL_LINEAR);
@@ -2316,20 +2362,10 @@ void view3DArea::drawTerra()
     if(terrainStreaming == true)
     {
         // Keep the followed area in memory when the camera moves away toward the globe.
-        const Vec eye = worldProjection.unproject(camera()->position());
-        const Vec chart = cameraToThisObj ? Vec(cameraToThisObj->cg_x, cameraToThisObj->cg_y, cameraToThisObj->cg_z) : eye;
+        const Vec chart = cameraToThisObj ? Vec(cameraToThisObj->cg_x, cameraToThisObj->cg_y, cameraToThisObj->cg_z)
+                                          : sceneCameraChart;
         const Vec focus = terrainCoordinates(chart, rotMap, offsetMapX, offsetMapZ);
-        double imagerySpan;
-        if (camera()->type() == Camera::ORTHOGRAPHIC) {
-            GLdouble halfWidth, halfHeight;
-            camera()->getOrthoWidthHeight(halfWidth, halfHeight);
-            imagerySpan = 2.0 * qMax(halfWidth, halfHeight);
-        } else {
-            const double height = qMax(0.0, eye.y - groundSurface(eye.x, eye.z));
-            const double fov = qMax(camera()->fieldOfView(), camera()->horizontalFieldOfView());
-            imagerySpan = 2.0 * std::tan(fov / 2.0) * height;
-        }
-        streamer->update(focus.x, focus.z, imagerySpan);
+        streamer->update(focus.x, focus.z, terrainFootprint);
         streamer->draw();
         // земля за подгруженной областью
         const bool isWater = streamer->waterFraction() > 0.5f;
@@ -2442,9 +2478,13 @@ void view3DArea::drawTerra()
     // За пределами карт продолжаем поверхность по той же сфере,
     // чуть ниже самой низкой точки карты, чтобы не было наложения
     {
-        const float r = qMin(900000.0, camera()->zFar() * 0.9);
-        const Vec cp = worldProjection.unproject(camera()->position());
-        const float y = terrainStreaming || terrain->loadCompleate ? outerGroundHeight : -50.0f;
+        const double groundRadius = FullereneGrid::earthRadius + backgroundElevation();
+        const double extent = qMin(M_PI / 2.0, sceneRadius() / groundRadius);
+        const double x = sceneCameraChart.x, z = sceneCameraChart.z;
+        const Vec earthCenter(0.0, -FullereneGrid::earthRadius, 0.0);
+        const Vec up = worldProjection.rotate(x, z, Vec(0, 1, 0));
+        const Vec north = worldProjection.rotate(x, z, Vec(1, 0, 0));
+        const Vec east = worldProjection.rotate(x, z, Vec(0, 0, 1));
         if (terrainImagery && overviewTexture == 0) {
             const QImage image = QImage(QStringLiteral(":/globe/earth.jpg")).convertToFormat(QImage::Format_RGBA8888);
             if (!image.isNull()) {
@@ -2468,31 +2508,30 @@ void view3DArea::drawTerra()
         } else {
             glColor3fv(outerGroundColor);
         }
-        const double referenceLon = worldProjection.geographic(cp.x, cp.z).longitude;
-        // кольца вокруг камеры: туман считается в вершинах, поэтому
-        // плоскость разбивается, чтобы дымка нарастала с расстоянием плавно
+        const double referenceLon = worldProjection.geographic(x, z).longitude;
+        // Densely spaced rings near the camera also smooth out the vertex fog.
         const int rings = 24, slices = 48;
-        for(int i = 0; i < rings; i++)
-        {
-            const float r0 = r * powf(float(i) / rings, 2.0f);
-            const float r1 = r * powf(float(i + 1) / rings, 2.0f);
+        for (int i = 0; i < rings; ++i) {
+            const double a0 = extent * i * i / (rings * rings);
+            const double a1 = extent * (i + 1) * (i + 1) / (rings * rings);
+            const double c0 = std::cos(a0), c1 = std::cos(a1);
+            const double s0 = std::sin(a0), s1 = std::sin(a1);
             glBegin(GL_QUAD_STRIP);
-            for(int j = 0; j <= slices; j++)
-            {
-                const float a = 2.0f * float(M_PI) * j / slices;
-                const float ca = cosf(a), sa = sinf(a);
-                for (const float radius : {r0, r1}) {
-                    const Vec chart(cp.x + radius * ca, y, cp.z + radius * sa);
-                    const Vec up = worldProjection.rotate(chart.x, chart.z, Vec(0, 1, 0));
-                    glNormal3d(up.x, up.y, up.z);
+            for (int j = 0; j <= slices; ++j) {
+                const double azimuth = 2.0 * M_PI * j / slices;
+                const Vec tangent = north * std::cos(azimuth) + east * std::sin(azimuth);
+                for (const Vec &normal : {c0 * up + s0 * tangent, c1 * up + s1 * tangent}) {
+                    const Vec point = earthCenter + groundRadius * normal;
+                    glNormal3d(normal.x, normal.y, normal.z);
                     if (textured) {
+                        const Vec chart = worldProjection.unproject(point);
                         const auto [lat, lon] = worldProjection.geographic(chart.x, chart.z);
                         const double u = 0.5 + (referenceLon + std::remainder(lon - referenceLon, 360.0)) / 360.0;
                         const double boundedLat = gradToRadian(qBound(-85.05, lat, 85.05));
                         const double v = 0.5 - std::asinh(std::tan(boundedLat)) / (2.0 * M_PI);
                         glTexCoord2d(u, v);
                     }
-                    emitProjected(chart);
+                    glVertex3d(point.x, point.y, point.z);
                 }
             }
             glEnd();
@@ -2646,8 +2685,8 @@ void view3DArea::keyPressEvent(QKeyEvent *e)
 {
     switch (e->key())
     {
-    case Qt::Key_Plus : {if (!cameraToThisObj) radiusScene*=2.0; break;}
-    case Qt::Key_Minus: {if (!cameraToThisObj) radiusScene/=2.0; break;}
+    case Qt::Key_Plus : {if (!cameraToThisObj) zoomFreeCamera(0.8f); break;}
+    case Qt::Key_Minus: {if (!cameraToThisObj) zoomFreeCamera(1.25f); break;}
     case Qt::Key_A:     {break;}
     case Qt::Key_0    : {setCameraToObject(-1);break;}
     case Qt::Key_1:
@@ -2665,7 +2704,7 @@ void view3DArea::keyPressEvent(QKeyEvent *e)
     case Qt::Key_8    : {setCameraToObject(7);break;}
     case Qt::Key_9    : {setCameraToObject(8);break;}
     case Qt::Key_Insert:
-        followCameraPan = {};
+        followCameraRotation = {};
         cameraToBack = true;
         break;
     // управление воспроизведением записи
@@ -2725,7 +2764,7 @@ void view3DArea::keyPressEvent(QKeyEvent *e)
     }
     case Qt::Key_U:
     {
-        followCameraPan = {};
+        followCameraRotation = {};
         if(cameraUp==false)
         {
             cameraUp=true;
@@ -2798,7 +2837,7 @@ void view3DArea::keyPressEvent(QKeyEvent *e)
         dpsi_camera=0.0;
         dteta_camera=0.0;
         dgamma_camera=0.0;
-        followCameraPan = {};
+        followCameraRotation = {};
 
         vecCameraInTargetSystem=glm::vec3(-1500,100,0);
 
@@ -2847,7 +2886,7 @@ void view3DArea::keyPressEvent(QKeyEvent *e)
 void view3DArea::setCameraToObject(int num)
 {
     cameraToBack=false;
-    followCameraPan = {};
+    followCameraRotation = {};
     // камера привязывается к идентификатору объекта: номер объекта в списке
     // меняется при удалении "замолчавших" объектов
     QVector<TSendVehicleVisSimple> *list = net.getVehicleObj();
@@ -2977,11 +3016,9 @@ void view3DArea::cameraToObject()
     vecCameraInGeoSys=vec1+(vecInObj*glm::transpose(matr));
 
 
-    const Vec followEye(vecCameraInGeoSys.x, vecCameraInGeoSys.y, vecCameraInGeoSys.z);
-    const Vec pannedEye = followEye + followCameraPan;
-    const Vec projectedEye = worldProjection.project(pannedEye);
-    camera()->setPosition(projectedEye);
-    setSceneCenter(worldProjection.project(Vec(pannedEye.x, 0.0, pannedEye.z)));
+    const Vec eye(vecCameraInGeoSys.x, vecCameraInGeoSys.y, vecCameraInGeoSys.z);
+    camera()->setPosition(worldProjection.project(eye));
+    camera()->setPivotPoint(worldProjection.project(Vec(eye.x, 0.0, eye.z)));
 
     curGamma    = radToGrad * cameraToThisObj->gamma;
     curPsi      = radToGrad * cameraToThisObj->psi;
@@ -3016,9 +3053,8 @@ void view3DArea::cameraToObject()
 
     if (levelChase) {
         camera()->setUpVector(worldProjection.rotate(vec1.x, vec1.z, Vec(0, 1, 0)));
-        // Move the chase camera and its look target by the same amount.
-        const Vec pan = projectedEye - worldProjection.project(followEye);
-        camera()->lookAt(worldProjection.project(Vec(vec1.x, vec1.y, vec1.z)) + pan);
+        camera()->lookAt(worldProjection.project(Vec(vec1.x, vec1.y, vec1.z)));
+        camera()->setOrientation(camera()->orientation() * followCameraRotation);
         return;
     }
 
@@ -3051,7 +3087,7 @@ void view3DArea::cameraToObject()
     camera()->frame()->rotate(qPI_2);
     camera()->frame()->rotate(qPsi);
     camera()->frame()->rotate(qGamma);
-    camera()->frame()->rotate(qTeta);
+    camera()->frame()->rotate(qTeta * followCameraRotation);
 }
 
 /*void view3DArea::setCameraToAircraft()

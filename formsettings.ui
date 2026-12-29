@@ -224,17 +224,29 @@
           <item>
            <widget class="QLabel" name="label_6">
             <property name="text">
-             <string>Размер сцены</string>
+             <string>Мин. радиус сцены</string>
             </property>
            </widget>
           </item>
           <item>
            <widget class="QDoubleSpinBox" name="doubleSpinBoxSizeScene">
-            <property name="maximum">
-             <double>99999999.989999994635582</double>
+            <property name="toolTip">
+             <string>Авто рассчитывает радиус по положению камеры. Можно задать нижнюю границу.</string>
             </property>
-            <property name="value">
-             <double>60000.000000000000000</double>
+            <property name="specialValueText">
+             <string>Авто</string>
+            </property>
+            <property name="suffix">
+             <string> м</string>
+            </property>
+            <property name="decimals">
+             <number>0</number>
+            </property>
+            <property name="maximum">
+             <double>100000000.000000000000000</double>
+            </property>
+            <property name="singleStep">
+             <double>1000.000000000000000</double>
             </property>
            </widget>
           </item>

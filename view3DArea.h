@@ -174,8 +174,6 @@ public:
     //! координаты камеры в СК цели
     glm::vec3 vecCameraInTargetSystem;
     glm::vec3 vecCameraInGeoSys;
-    //! размер сцены, метры
-    double radiusScene;
     //! ограничение на КАИ
     LimitPositionKAI *limit;
    QOpenGLFunctions_3_2_Compatibility *glFunc;
@@ -237,9 +235,9 @@ private:
     int cameraToObjIndex;
     //! идентификатор объекта, к которому привязана камера (-1 - нет)
     int cameraObjId;
-    QPointF cameraPanPosition;
-    qglviewer::Vec followCameraPan;
-    void panCamera(const QPointF &delta);
+    QPointF cameraDragPosition;
+    qglviewer::Quaternion followCameraRotation;
+    void rotateCamera(const QPointF &delta);
     //! удаление объектов без данных через, с (0 - не удалять)
     int staleTimeoutSec;
     //! часы сцены, позиция воспроизведения записи, мс, пауза
@@ -259,6 +257,7 @@ private:
     //! признак отрисовки вертикальных линий
     bool vertLine;
     bool groundTrack = true;
+    double backgroundElevation() const;
     double groundSurface(double x, double z, bool *hasElevation = nullptr) const;
     //! признак отрисовки информации в основном окне
     bool info;
@@ -351,6 +350,7 @@ private:
     void restoreLocalView();
     void updateGlobePosition(bool center = false);
     void refreshGlobeTiles();
+    void zoomFreeCamera(float factor);
     void zoomFollowCamera(float factor);
     void animateFollowDistance(float target, int duration, bool exponential);
     //! подгрузка рельефа вокруг камеры по ходу полета
@@ -358,6 +358,11 @@ private:
     TerrainElevationService *terrainQueries = nullptr;
     FullereneGrid::Projection worldProjection;
     void updateWorldProjection();
+    void updateSceneBounds();
+    double minimumSceneRadius = 0.0;
+    qglviewer::Vec sceneCameraChart;
+    double sceneHorizon = 0.0;
+    double terrainFootprint = 0.0;
     void emitProjected(const qglviewer::Vec &chart) const;
     void mapPlacementChanged();
     //! признак подгрузки рельефа (вместо карты из файла)
@@ -441,7 +446,7 @@ public slots:
     void setMultTime(double);
     //! глубина тумана
     void setDensityFog(double);
-    //! размер сцены
+    //! минимальный радиус сцены, 0 — автоматически
     void setSizeScene(double);
     //! отрисовка сетки
     void setGrid(bool);
