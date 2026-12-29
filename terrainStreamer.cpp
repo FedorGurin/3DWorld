@@ -157,14 +157,22 @@ TerrainStreamer::OverviewTile TerrainStreamer::overviewTile(int zoom, int x, int
         return {};
     OverviewTile tile;
     tile.cachePath = satellite ? imagePath(zoom, x, y) : tilePath(zoom, x, y);
-    if (satellite) {
-        tile.image = visualVarTiles.load(zoom, x, y);
-        if (tile.image.isNull())
-            tile.image.load(tile.cachePath);
-    } else {
-        tile.image = localElevation(zoom, x, y);
-    }
-    if (!offlineTiles && tile.image.isNull())
+    const QSize tileSize(TILE_PX, TILE_PX);
+    tile.read = [source = visualVarTiles, directory = elevationDirectory, path = tile.cachePath,
+                 zoom, x, y, satellite, tileSize] {
+        if (satellite) {
+            const QImage local = source.load(zoom, x, y);
+            return local.isNull() ? QImage(path) : local;
+        }
+        if (!directory.isEmpty()) {
+            const QImage local(QStringLiteral("%1/%2/%3/%4.png").arg(directory).arg(zoom).arg(x).arg(y));
+            if (local.size() == tileSize)
+                return local;
+        }
+        const QImage cached(path);
+        return cached.size() == tileSize ? cached : QImage();
+    };
+    if (!offlineTiles)
         tile.url = makeUrl(satellite ? imageryUrl : urlTemplate, zoom, x, y);
     return tile;
 }

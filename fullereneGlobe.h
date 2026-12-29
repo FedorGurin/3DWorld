@@ -5,6 +5,7 @@
 #include <array>
 
 class GlobeSurface;
+class GlobeImagery;
 class QCheckBox;
 class QComboBox;
 class QLabel;
@@ -18,15 +19,24 @@ public:
     void selectEarth();
     void centerOn(double latitude, double longitude);
     void setRegionalFrame(const QImage &frame, bool fromRegionalZoom);
+    void updateRegionalFrame(const QImage &frame);
+    bool regionalFrameVisible() const;
     void setObjectPosition(bool valid, double latitude, double longitude);
+    void approachObject(double latitude, double longitude);
     void setSkyTime(bool astronomical, const QDateTime &utc);
     void reloadTiles();
 
 signals:
     void localViewRequested();
     void skyTimeShiftRequested(int pixels);
+    void regionalScaleChanged(float factor);
+    void followObjectRequested();
+    void objectApproachFinished();
 
 private:
+    void resizeEvent(QResizeEvent *event) override;
+    void layoutOverlays();
+    void requestTile(int x, int y, bool satellite);
     void placeTile(int x, int y, bool satellite, const QImage &image);
     void updateStatus();
     void loadOrbitCatalogs();
@@ -34,15 +44,18 @@ private:
 
     TerrainStreamer *terrain_;
     GlobeSurface *surface_;
+    GlobeImagery *imagery_;
+    QWidget *controls_;
+    QWidget *footer_;
     QComboBox *body_;
     QLabel *status_;
     QLabel *attribution_;
-    QCheckBox *gps_;
-    QCheckBox *starlink_;
-    std::array<QVector<SatelliteOrbits::Orbit>, 2> orbits_;
-    std::array<bool, 2> requestedOrbits_{};
+    std::array<QCheckBox *, 3> orbitSwitches_;
+    std::array<QVector<SatelliteOrbits::Orbit>, 3> orbits_;
+    std::array<bool, 3> requestedOrbits_{};
     QDateTime fixedTime_;
     bool astronomical_ = false;
+    quint64 tileGeneration_ = 0;
     QNetworkAccessManager *network_ = nullptr;
     QNetworkAccessManager *orbitNetwork_ = nullptr;
     int pending_ = 0;

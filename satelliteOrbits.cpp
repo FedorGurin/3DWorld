@@ -28,6 +28,7 @@ QVector<Orbit> readGpCsv(const QByteArray &csv, int limit)
     if (lines.isEmpty() ||
         !lines.first().startsWith("OBJECT_NAME,OBJECT_ID,EPOCH,MEAN_MOTION,ECCENTRICITY,INCLINATION,RA_OF_ASC_NODE,ARG_OF_PERICENTER,MEAN_ANOMALY"))
         return {};
+    const auto noradColumn = lines.first().trimmed().split(',').indexOf("NORAD_CAT_ID");
     QVector<Orbit> result;
     for (int row = 1; row < lines.size(); ++row) {
         const auto parts = lines[row].split(',');
@@ -58,7 +59,9 @@ QVector<Orbit> readGpCsv(const QByteArray &csv, int limit)
                                  std::cos(node) * std::cos(inclination), std::sin(inclination));
         result.append({epoch, rate, qDegreesToRadians(values[5]), values[1], radius, node,
                        std::cos(periapsis) * ascending + std::sin(periapsis) * lateral,
-                       -std::sin(periapsis) * ascending + std::cos(periapsis) * lateral});
+                       -std::sin(periapsis) * ascending + std::cos(periapsis) * lateral,
+                       {QString::fromUtf8(parts[0].trimmed()), QString::fromLatin1(parts[1].trimmed()),
+                        noradColumn >= 0 ? QString::fromLatin1(parts.value(noradColumn).trimmed()) : QString()}});
     }
     std::sort(result.begin(), result.end(), [](const Orbit &a, const Orbit &b) {
         return a.node == b.node ? a.meanAnomaly < b.meanAnomaly : a.node < b.node;
@@ -77,7 +80,7 @@ Layer project(const QVector<Orbit> &orbits, const QDateTime &utc)
     Layer layer;
     const double daysSinceJ2000 = utc.toMSecsSinceEpoch() / (secondsPerDay * 1000.0) - 10957.5;
     const double sidereal = qDegreesToRadians(std::remainder(280.46061837 + 360.98564736629 * daysSinceJ2000, 360.0));
-    layer.positions.reserve(orbits.size());
+    layer.satellites.reserve(orbits.size());
     int lastPlane = -1;
     for (const auto &orbit : orbits) {
         const double elapsed = orbit.epoch.msecsTo(utc) / 1000.0;
@@ -86,7 +89,7 @@ Layer project(const QVector<Orbit> &orbits, const QDateTime &utc)
         for (int step = 0; step < 10; ++step)
             eccentric -= (eccentric - orbit.eccentricity * std::sin(eccentric) - mean) /
                          (1.0 - orbit.eccentricity * std::cos(eccentric));
-        layer.positions.append(position(orbit, eccentric, sidereal));
+        layer.satellites.append({position(orbit, eccentric, sidereal), orbit.identifier});
         layer.radius = qMax(layer.radius, float(orbit.semiMajorAxis * (1.0 + orbit.eccentricity)));
 
         const int plane = int(orbit.node / (M_PI / 3.0));

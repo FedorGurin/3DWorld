@@ -6,6 +6,12 @@
 
 namespace SatelliteOrbits {
 
+struct Identifier {
+    QString name;
+    QString international;
+    QString norad;
+};
+
 struct Orbit {
     QDateTime epoch;
     double meanRate;
@@ -15,10 +21,16 @@ struct Orbit {
     double node;
     QVector3D periapsis;
     QVector3D quadrature;
+    Identifier identifier;
+};
+
+struct Satellite {
+    QVector3D position;
+    Identifier identifier;
 };
 
 struct Layer {
-    QVector<QVector3D> positions;
+    QVector<Satellite> satellites;
     QVector<QVector<QVector3D>> paths;
     float radius = 1.0f;
 };

@@ -1,4 +1,5 @@
 #include "view3DSky.h"
+#include "starCatalog.h"
 #include "QGLViewer/quaternion.h"
 
 #include <math.h>
@@ -33,14 +34,6 @@ static glm::vec3 mixColor(const glm::vec3 &a, const glm::vec3 &b, float t)
 namespace {
 constexpr double radians = M_PI / 180.0;
 constexpr qint64 j2000UtcMillis = 946728000000LL; // 2000-01-01 12:00 UTC
-
-struct CatalogStar {
-    float x, y, z, magnitude, colorIndex;
-};
-
-constexpr CatalogStar brightStars[] = {
-#include "brightstarcatalog.inc"
-};
 
 glm::dmat3 rotateEquatorialZ(double angle)
 {

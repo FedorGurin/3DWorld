@@ -6,6 +6,7 @@
 #include <QFile>
 #include <QHash>
 #include <QElapsedTimer>
+#include <QVariantAnimation>
 #include <QTextStream>
 #include <QTextCodec>
 #include <QLocale>
@@ -327,12 +328,26 @@ private:
     bool globeNeedsTiles = true;
     void showGlobe();
     void openGlobe(bool fromRegionalZoom);
+    bool regionalFramePending = false;
+    bool drawingRegionalFrame = false;
+    bool regionalZoomActive = false;
+    bool globeAfterFollowZoom = false;
+    bool exponentialFollowZoom = false;
+    float followZoomStart = 1.0f, followZoomEnd = 1.0f;
+    float regionalZoomFactor = 1.0f;
+    glm::vec3 regionalFollowOffset;
+    qglviewer::Vec regionalFreeOffset;
+    QVariantAnimation followZoom_;
+    void captureRegionalFrame(float factor);
+    void followObjectFromGlobe();
+    void finishGlobeApproach();
     void restoreLocalView();
     void updateGlobePosition(bool center = false);
     void refreshGlobeTiles();
     void zoomFollowCamera(float factor);
     //! подгрузка рельефа вокруг камеры по ходу полета
     TerrainStreamer *streamer;
+    void animateFollowDistance(float target, int duration, bool exponential);
     FullereneGrid::Projection worldProjection;
     void updateWorldProjection();
     void emitProjected(const qglviewer::Vec &chart) const;

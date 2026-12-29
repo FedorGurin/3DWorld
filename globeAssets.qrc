@@ -6,5 +6,6 @@
         <file alias="moon.jpg">resources/moon.jpg</file>
         <file alias="gps.csv">resources/gps-orbits.csv</file>
         <file alias="starlink.csv">resources/starlink-orbits.csv</file>
+        <file alias="glonass.csv">resources/glonass-orbits.csv</file>
     </qresource>
 </RCC>

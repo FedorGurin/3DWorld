@@ -28,6 +28,7 @@
 #include <QFileInfo>
 #include <QStandardPaths>
 #include "terrainColor.h"
+#include <QTimer>
 
 
 using namespace qglviewer;
@@ -200,6 +201,25 @@ static TerrainGridPlacement placeTerrainGrid(const TASCII_MAP &map, const Terrai
 view3DArea::view3DArea():QGLViewer()
 {
     glFunc = 0;
+    followZoom_.setStartValue(0.0f);
+    followZoom_.setEndValue(1.0f);
+    connect(&followZoom_, &QVariantAnimation::valueChanged, this, [this](const QVariant &value) {
+        if (followZoom_.state() != QAbstractAnimation::Running)
+            return;
+        const float distance = glm::length(vecCameraInTargetSystem);
+        const float t = value.toFloat();
+        const float target = exponentialFollowZoom
+            ? followZoomStart * std::pow(followZoomEnd / followZoomStart, t)
+            : followZoomStart + (followZoomEnd - followZoomStart) * t;
+        if (distance > 0.0f)
+            vecCameraInTargetSystem *= target / distance;
+        update();
+    });
+    connect(&followZoom_, &QVariantAnimation::finished, this, [this] {
+        if (globeAfterFollowZoom && cameraToThisObj)
+            openGlobe(true);
+    });
+
     terrainList        = 0;
     terrainListVersion = -1;
     terrainStreaming   = false;
@@ -878,7 +898,8 @@ void view3DArea::paintGL()
     updateFlightDisplay();
     if (globe && globe->isVisible()) {
         updateGlobePosition();
-        return;
+        if (!drawingRegionalFrame)
+            return;
     }
 
     double d;
@@ -897,6 +918,8 @@ void view3DArea::paintGL()
         const auto &object = *cameraToThisObj;
         if (const auto *model = findObjByCode(object.code)) {
             const double scale = model->scale * (dataFromTXTFile ? txtScale : 1.0f);
+        if (drawingRegionalFrame)
+            d = qMax(d, 2.0 * globeDistance * regionalZoomFactor);
             const Vec center = worldProjection.project(Vec(object.cg_x, object.cg_y, object.cg_z));
             const double front = -camera()->cameraCoordinatesOf(center).z - model->radius * scale;
             nearCoefficient = qMin(nearCoefficient, qMax(0.1, front * 0.5) /
@@ -1809,10 +1832,19 @@ void view3DArea::openGlobe(bool fromRegionalZoom)
     globe->setRegionalFrame(regionalFrame, fromRegionalZoom);
     if (globeNeedsTiles) {
         globe->reloadTiles();
+        connect(globe, &FullereneGlobe::regionalScaleChanged, this, &view3DArea::captureRegionalFrame);
+        connect(globe, &FullereneGlobe::followObjectRequested, this, &view3DArea::followObjectFromGlobe);
+        connect(globe, &FullereneGlobe::objectApproachFinished, this, &view3DArea::finishGlobeApproach);
         globeNeedsTiles = false;
     }
     globe->setGeometry(rect());
     globe->show();
+    followZoom_.stop();
+    regionalZoomActive = fromRegionalZoom;
+    regionalZoomFactor = 1.0f;
+    regionalFollowOffset = vecCameraInTargetSystem;
+    regionalFreeOffset = camera()->position() - camera()->pivotPoint();
+    cameraToObject();
     globe->raise();
     globe->setFocus();
 }
@@ -1828,9 +1860,73 @@ void view3DArea::refreshGlobeTiles()
 {
     globeNeedsTiles = true;
     if (globe && globe->isVisible()) {
+void view3DArea::captureRegionalFrame(float factor)
+{
+    if (!regionalZoomActive || !globe->isVisible())
+        return;
+    regionalZoomFactor = factor;
+    if (regionalFramePending)
+        return;
+    regionalFramePending = true;
+    QTimer::singleShot(85, this, [this] {
+        regionalFramePending = false;
+        if (!regionalZoomActive || !globe->isVisible() || !globe->regionalFrameVisible())
+            return;
+        if (cameraToThisObj)
+            vecCameraInTargetSystem = regionalFollowOffset * regionalZoomFactor;
+        else
+            camera()->setPosition(camera()->pivotPoint() + regionalFreeOffset * regionalZoomFactor);
+        drawingRegionalFrame = true;
+        const QImage frame = grabFramebuffer();
+        drawingRegionalFrame = false;
+        globe->updateRegionalFrame(frame);
+    });
+}
+
+void view3DArea::followObjectFromGlobe()
+{
+    if (net.getVehicleObj()->isEmpty())
+        return;
+    setCameraToObject(0);
+    if (!cameraToThisObj)
+        return;
+    cameraUp = false;
+    const auto &object = *cameraToThisObj;
+    const auto location = worldProjection.geographic(object.cg_x, object.cg_z);
+    regionalZoomActive = true;
+    regionalZoomFactor = 1.0f;
+    const glm::vec3 chase = object.code == NpuTelemetry::aircraftModelCode
+        ? glm::vec3(-23.0f, 8.0f, 20.0f) : glm::vec3(-1500.0f, 100.0f, 0.0f);
+    regionalFollowOffset = glm::normalize(chase) * float(globeDistance);
+    regionalFreeOffset = camera()->position() - camera()->pivotPoint();
+    vecCameraInTargetSystem = regionalFollowOffset;
+    drawingRegionalFrame = true;
+    const QImage frame = grabFramebuffer();
+    drawingRegionalFrame = false;
+    globe->updateRegionalFrame(frame);
+    globe->approachObject(location.latitude, location.longitude);
+}
+
+void view3DArea::finishGlobeApproach()
+{
+    restoreLocalView();
+    if (!cameraToThisObj)
+        return;
+    const float destination = cameraToThisObj->code == NpuTelemetry::aircraftModelCode
+        ? glm::length(glm::vec3(-23.0f, 8.0f, 20.0f)) : glm::length(glm::vec3(-1500.0f, 100.0f, 0.0f));
+    globeAfterFollowZoom = false;
+    animateFollowDistance(destination, 1650, true);
+}
+
         globe->reloadTiles();
         globeNeedsTiles = false;
     }
+    if (regionalZoomActive) {
+        vecCameraInTargetSystem = regionalFollowOffset;
+        if (!cameraToThisObj)
+            camera()->setPosition(camera()->pivotPoint() + regionalFreeOffset);
+    }
+    regionalZoomActive = false;
 }
 
 void view3DArea::updateGlobePosition(bool center)
@@ -1856,15 +1952,24 @@ void view3DArea::resizeEvent(QResizeEvent *event)
 
 void view3DArea::zoomFollowCamera(float factor)
 {
-    const float distance = glm::length(vecCameraInTargetSystem);
-    const float requested = distance * factor;
-    if (distance <= 0.0f)
+    const float previousTarget = followZoom_.state() == QAbstractAnimation::Running && !exponentialFollowZoom
+        ? followZoomEnd : glm::length(vecCameraInTargetSystem);
+    const float requested = previousTarget * factor;
+    globeAfterFollowZoom = factor > 1.0f && requested >= globeDistance;
+    animateFollowDistance(qBound(12.0f, requested, float(globeDistance)), 175, false);
+}
+
+void view3DArea::animateFollowDistance(float target, int duration, bool exponential)
+{
+    followZoom_.stop();
+    if (glm::length(vecCameraInTargetSystem) == 0.0f)
         vecCameraInTargetSystem = glm::vec3(-12.0f, 0, 0);
-    else
-        vecCameraInTargetSystem *= qBound(12.0f, requested, float(globeDistance)) / distance;
-    if (factor > 1.0f && requested >= globeDistance)
-        openGlobe(true);
-    update();
+    followZoomStart = glm::length(vecCameraInTargetSystem);
+    followZoomEnd = target;
+    exponentialFollowZoom = exponential;
+    followZoom_.setDuration(duration);
+    followZoom_.setEasingCurve(exponential ? QEasingCurve::InOutSine : QEasingCurve::OutCubic);
+    followZoom_.start();
 }
 
 void view3DArea::wheelEvent(QWheelEvent *event)
@@ -2439,7 +2544,12 @@ void view3DArea::keyPressEvent(QKeyEvent *e)
     case Qt::Key_Minus: {if (!cameraToThisObj) radiusScene/=2.0; break;}
     case Qt::Key_A:     {break;}
     case Qt::Key_0    : {setCameraToObject(-1);break;}
-    case Qt::Key_1    : {setCameraToObject(0);break;}
+    case Qt::Key_1:
+        if (globe && globe->isVisible())
+            followObjectFromGlobe();
+        else
+            setCameraToObject(0);
+        break;
     case Qt::Key_2    : {setCameraToObject(1);break;}
     case Qt::Key_3    : {setCameraToObject(2);break;}
     case Qt::Key_4    : {setCameraToObject(3);break;}

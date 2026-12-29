@@ -10,6 +10,7 @@
 #include <QVector>
 #include <QtGui/qopengl.h>
 
+#include <functional>
 #include "visualvartiles.h"
 #include "fullereneGrid.h"
 
@@ -45,7 +46,7 @@ public:
     QString imagerySource() const;
     QString loadingStatus() const {return lastStatus;}
     struct OverviewTile {
-        QImage image;
+        std::function<QImage()> read;
         QString url;
         QString cachePath;
     };

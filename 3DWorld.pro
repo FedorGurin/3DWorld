@@ -69,6 +69,8 @@ SOURCES += main.cpp\
     flightDisplay.cpp \
     fullereneGrid.cpp \
     fullereneGlobe.cpp \
+    globeImagery.cpp \
+    solarSystem.cpp \
     satelliteOrbits.cpp \
     buildingMap.cpp \
     terrainDownloader.cpp \
@@ -88,11 +90,14 @@ OBJ_Loader.h \
     view3DSky.h \
     brightstarcatalog.inc \
     view3DHud.h \
+    starCatalog.h \
     flightDisplay.h \
     fullereneGrid.h \
     fractalHeight.h \
     fullereneGlobe.h \
     satelliteOrbits.h \
+    globeImagery.h \
+    solarSystem.h \
     buildingMap.h \
     terrainDownloader.h \
     terrainStreamer.h \
