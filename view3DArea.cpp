@@ -1,5 +1,6 @@
 #include "view3DArea.h"
 #include "fullereneGlobe.h"
+#include "terrainElevationService.h"
 
 #include <string.h>
 #include <stdlib.h>
@@ -27,8 +28,8 @@
 #include <QDir>
 #include <QFileInfo>
 #include <QStandardPaths>
-#include "terrainColor.h"
 #include <QTimer>
+#include "terrainColor.h"
 
 
 using namespace qglviewer;
@@ -200,7 +201,6 @@ static TerrainGridPlacement placeTerrainGrid(const TASCII_MAP &map, const Terrai
 
 view3DArea::view3DArea():QGLViewer()
 {
-    glFunc = 0;
     followZoom_.setStartValue(0.0f);
     followZoom_.setEndValue(1.0f);
     connect(&followZoom_, &QVariantAnimation::valueChanged, this, [this](const QVariant &value) {
@@ -220,6 +220,7 @@ view3DArea::view3DArea():QGLViewer()
             openGlobe(true);
     });
 
+    glFunc = 0;
     terrainList        = 0;
     terrainListVersion = -1;
     terrainStreaming   = false;
@@ -451,12 +452,22 @@ bool view3DArea::startNpuTelemetry()
     return true;
 }
 
+void view3DArea::startTerrainQueries(const QHostAddress &address, quint16 port)
+{
+    if (port == 0)
+        return;
+    terrainQueries = new TerrainElevationService(streamer, terrain, this);
+    terrainQueries->start(address, port);
+}
+
 void view3DArea::setLocalTileSettings(const QString &settingsFile, bool offline, const QString &directory)
 {
     visualVarSettingsFile = settingsFile;
     elevationDirectory = directory;
     offlineTerrain = offline;
     streamer->setLocalTiles(VisualVarTiles(visualVarSettingsFile), offlineTerrain, elevationDirectory);
+    if (terrainQueries)
+        terrainQueries->resetCache();
     setting->setTerrainSource(offlineTerrain, visualVarSettingsFile, elevationDirectory);
     setting->setTerrainStatus({});
     refreshGlobeTiles();
@@ -907,6 +918,8 @@ void view3DArea::paintGL()
     {
         const double altitude = qMax(0.0, cameraToThisObj->cg_y);
         d = qMax(1000.0, 6371000.0 * atan(sqrt(altitude * (2 * 6371000.0 + altitude)) / 6371000.0));
+        if (drawingRegionalFrame)
+            d = qMax(d, 2.0 * globeDistance * regionalZoomFactor);
         setSceneRadius(d);
     }else
     {
@@ -918,8 +931,6 @@ void view3DArea::paintGL()
         const auto &object = *cameraToThisObj;
         if (const auto *model = findObjByCode(object.code)) {
             const double scale = model->scale * (dataFromTXTFile ? txtScale : 1.0f);
-        if (drawingRegionalFrame)
-            d = qMax(d, 2.0 * globeDistance * regionalZoomFactor);
             const Vec center = worldProjection.project(Vec(object.cg_x, object.cg_y, object.cg_z));
             const double front = -camera()->cameraCoordinatesOf(center).z - model->radius * scale;
             nearCoefficient = qMin(nearCoefficient, qMax(0.1, front * 0.5) /
@@ -1821,10 +1832,19 @@ void view3DArea::openGlobe(bool fromRegionalZoom)
         globe = new FullereneGlobe(streamer, this);
         connect(globe, &FullereneGlobe::localViewRequested, this, &view3DArea::restoreLocalView);
         connect(globe, &FullereneGlobe::skyTimeShiftRequested, this, &view3DArea::shiftSkyTime);
+        connect(globe, &FullereneGlobe::regionalScaleChanged, this, &view3DArea::captureRegionalFrame);
+        connect(globe, &FullereneGlobe::followObjectRequested, this, &view3DArea::followObjectFromGlobe);
+        connect(globe, &FullereneGlobe::objectApproachFinished, this, &view3DArea::finishGlobeApproach);
     } else if (globe->isVisible()) {
         globe->setFocus();
         return;
     }
+    followZoom_.stop();
+    regionalZoomActive = fromRegionalZoom;
+    regionalZoomFactor = 1.0f;
+    regionalFollowOffset = vecCameraInTargetSystem;
+    regionalFreeOffset = camera()->position() - camera()->pivotPoint();
+    cameraToObject();
     const QImage regionalFrame = grabFramebuffer();
     globe->selectEarth();
     globe->setSkyTime(astronomicalSky, fixedSkyTime);
@@ -1832,34 +1852,14 @@ void view3DArea::openGlobe(bool fromRegionalZoom)
     globe->setRegionalFrame(regionalFrame, fromRegionalZoom);
     if (globeNeedsTiles) {
         globe->reloadTiles();
-        connect(globe, &FullereneGlobe::regionalScaleChanged, this, &view3DArea::captureRegionalFrame);
-        connect(globe, &FullereneGlobe::followObjectRequested, this, &view3DArea::followObjectFromGlobe);
-        connect(globe, &FullereneGlobe::objectApproachFinished, this, &view3DArea::finishGlobeApproach);
         globeNeedsTiles = false;
     }
     globe->setGeometry(rect());
     globe->show();
-    followZoom_.stop();
-    regionalZoomActive = fromRegionalZoom;
-    regionalZoomFactor = 1.0f;
-    regionalFollowOffset = vecCameraInTargetSystem;
-    regionalFreeOffset = camera()->position() - camera()->pivotPoint();
-    cameraToObject();
     globe->raise();
     globe->setFocus();
 }
 
-void view3DArea::restoreLocalView()
-{
-    globe->hide();
-    setFocus();
-    update();
-}
-
-void view3DArea::refreshGlobeTiles()
-{
-    globeNeedsTiles = true;
-    if (globe && globe->isVisible()) {
 void view3DArea::captureRegionalFrame(float factor)
 {
     if (!regionalZoomActive || !globe->isVisible())
@@ -1918,15 +1918,26 @@ void view3DArea::finishGlobeApproach()
     animateFollowDistance(destination, 1650, true);
 }
 
-        globe->reloadTiles();
-        globeNeedsTiles = false;
-    }
+void view3DArea::restoreLocalView()
+{
+    globe->hide();
     if (regionalZoomActive) {
         vecCameraInTargetSystem = regionalFollowOffset;
         if (!cameraToThisObj)
             camera()->setPosition(camera()->pivotPoint() + regionalFreeOffset);
     }
     regionalZoomActive = false;
+    setFocus();
+    update();
+}
+
+void view3DArea::refreshGlobeTiles()
+{
+    globeNeedsTiles = true;
+    if (globe && globe->isVisible()) {
+        globe->reloadTiles();
+        globeNeedsTiles = false;
+    }
 }
 
 void view3DArea::updateGlobePosition(bool center)
@@ -2131,6 +2142,11 @@ void view3DArea::drawStateLine(double sceneRange)
                 << (data.groundSpeed ? tr("Путевая скорость  %1") : tr("Скорость  %1"))
                        .arg(measure(data.speed * 3.6, 0, tr(" км/ч")))
                 << tr("Перегрузка  %1").arg(measure(data.loadFactor, 2, tr(" g")));
+        if (cameraToThisObj->id == NpuTelemetry::aircraftId) {
+            const double rpm = npuTelemetry.hasEngineRpm(sceneClock.elapsed())
+                ? npuTelemetry.engineRpm() : std::numeric_limits<double>::quiet_NaN();
+            details << tr("Двигатель  %1").arg(measure(rpm, 0, tr(" об/мин")));
+        }
     }
     if (info && cameraToThisObj) {
         auto triple = [](const QString &label, double x, double y, double z) {
@@ -2142,11 +2158,6 @@ void view3DArea::drawStateLine(double sceneRange)
                 << triple(tr("Координаты X/Y/Z"), curX, curY, curZ)
                 << triple(tr("Скорость X/Y/Z"), curVx_g, curVy_g, curVz_g)
                 << triple(tr("Скорость в осях борта"), curVx_c, curVy_c, curVz_c)
-        if (cameraToThisObj->id == NpuTelemetry::aircraftId) {
-            const double rpm = npuTelemetry.hasEngineRpm(sceneClock.elapsed())
-                ? npuTelemetry.engineRpm() : std::numeric_limits<double>::quiet_NaN();
-            details << tr("Двигатель  %1").arg(measure(rpm, 0, tr(" об/мин")));
-        }
                 << triple(tr("Угловая скорость"), curWx, curWy, curWz)
                 << triple(tr("Перегрузка X/Y/Z"), curNxa, curNya, curNza)
                 << tr("Атака %1° · скольжение %2°").arg(curAlfa, 0, 'f', 1).arg(curBeta, 0, 'f', 1);

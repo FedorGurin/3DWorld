@@ -74,6 +74,7 @@ SOURCES += main.cpp\
     satelliteOrbits.cpp \
     buildingMap.cpp \
     terrainDownloader.cpp \
+    terrainElevationService.cpp \
     terrainStreamer.cpp \
     visualvartiles.cpp \
     nputelemetry.cpp \
@@ -89,17 +90,18 @@ OBJ_Loader.h \
     view3DTerrain.h \
     view3DSky.h \
     brightstarcatalog.inc \
-    view3DHud.h \
     starCatalog.h \
+    view3DHud.h \
     flightDisplay.h \
     fullereneGrid.h \
     fractalHeight.h \
     fullereneGlobe.h \
-    satelliteOrbits.h \
     globeImagery.h \
     solarSystem.h \
+    satelliteOrbits.h \
     buildingMap.h \
     terrainDownloader.h \
+    terrainElevationService.h \
     terrainStreamer.h \
     visualvartiles.h \
     nputelemetry.h \

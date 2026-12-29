@@ -1,6 +1,8 @@
 #include "view3DTerrain.h"
 #include <QApplication>
 #include "dataPath.h"
+#include <cmath>
+#include <limits>
 View3DTerrain::View3DTerrain(QWidget *parent):QGLWidget(parent)
 {
     dialog=new QFileDialog(this);
@@ -65,6 +67,41 @@ bool View3DTerrain::openTerrainMap(QString nameFile)
     }
     loadFile(path);
     return true;
+}
+
+std::optional<double> View3DTerrain::elevationAt(double latitude, double longitude) const
+{
+    if (!loadCompleate)
+        return std::nullopt;
+    const auto &map = *mapH;
+    if (!std::isfinite(map.xllcorner) || !std::isfinite(map.yllcorner) || !std::isfinite(map.cellsize))
+        return std::nullopt;
+    double east = std::remainder(longitude - map.xllcorner, 360.0);
+    if (east < -1e-10)
+        east += 360.0;
+    const double rawCol = east / map.cellsize;
+    const double rawRow = (map.nrows - 1) - (latitude - map.yllcorner) / map.cellsize;
+    constexpr double tolerance = 1e-7;
+    if (rawRow < -tolerance || rawCol < -tolerance || rawRow > map.nrows - 1 + tolerance || rawCol > map.ncols - 1 + tolerance)
+        return std::nullopt;
+    const double col = qBound(0.0, rawCol, double(map.ncols - 1));
+    const double row = qBound(0.0, rawRow, double(map.nrows - 1));
+    const int i = qMin(int(row), int(map.nrows - 2));
+    const int j = qMin(int(col), int(map.ncols - 2));
+    const double u = col - j, v = row - i;
+    double height = 0.0;
+    const auto add = [&](int y, int x, double weight) {
+        if (weight <= 0.0)
+            return true;
+        if (!map.validElevation[y].testBit(x))
+            return false;
+        height += weight * map.data[y][x];
+        return true;
+    };
+    const bool valid = u + v <= 1.0
+        ? add(i, j, 1.0 - u - v) && add(i, j + 1, u) && add(i + 1, j, v)
+        : add(i + 1, j + 1, u + v - 1.0) && add(i, j + 1, 1.0 - v) && add(i + 1, j, 1.0 - u);
+    return valid ? std::optional<double>(height) : std::nullopt;
 }
 
 void View3DTerrain::slotAccepted()
@@ -134,8 +171,10 @@ void ThreadParser::setParserFile(TASCII_MAP *mapH_, const QString &fileName_)
 void ThreadParser::run()
 {
     mapH->data.clear();
+    mapH->validElevation.clear();
     mapH->dataVectors.clear();
     mapH->normals.clear();
+    mapH->xllcorner = mapH->yllcorner = mapH->cellsize = std::numeric_limits<double>::quiet_NaN();
     mapH->ncols = 0;
     mapH->nrows = 0;
     mapH->minHeight = 0.0;
@@ -190,7 +229,8 @@ void ThreadParser::run()
         else break;
         firstDataLine = i + 1;
     }
-    if(ncols < 2 || nrows < 2 || mapH->cellsize <= 0.0)
+    if(ncols < 2 || nrows < 2 || !std::isfinite(mapH->xllcorner) || !std::isfinite(mapH->yllcorner) ||
+       !std::isfinite(mapH->cellsize) || mapH->cellsize <= 0.0)
     {
         qWarning("Terrain file: wrong header");
         return;
@@ -199,17 +239,19 @@ void ThreadParser::run()
     for(long i=firstDataLine;i<list.size();i++)
     {
         QVector<double> vec;
-        QStringList tempList=list[i].split(" ",QString::SkipEmptyParts);
-        for(int j=0;j<tempList.size();j++)
-        {
-            double h = tempList[j].toDouble();
-            // точки без данных считаем уровнем моря
-            if(h == nodata)
-                h = 0.0;
-            vec.push_back(h);
+        const QStringList values = list[i].split(" ", QString::SkipEmptyParts);
+        QBitArray valid(values.size());
+        for (int j = 0; j < values.size(); ++j) {
+            bool number = false;
+            const double height = values[j].toDouble(&number);
+            const bool measured = number && std::isfinite(height) && height != nodata;
+            valid.setBit(j, measured);
+            vec.push_back(measured ? height : 0.0);
         }
-        if(vec.isEmpty() == false)
+        if (!vec.isEmpty()) {
             mapH->data.push_back(vec);
+            mapH->validElevation.push_back(valid);
+        }
     }
     // файл может быть короче, чем указано в заголовке
     if(mapH->data.size() < nrows)

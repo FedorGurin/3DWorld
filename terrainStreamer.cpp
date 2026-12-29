@@ -14,6 +14,7 @@
 #include <QVector3D>
 #include <math.h>
 #include <algorithm>
+#include <cmath>
 
 #ifndef GL_GENERATE_MIPMAP
 #define GL_GENERATE_MIPMAP 0x8191
@@ -53,6 +54,14 @@ static double latToTile(double lat, int z)
 {
     const double r = lat * M_PI / 180.0;
     return (1.0 - log(tan(r) + 1.0 / cos(r)) / M_PI) / 2.0 * (1 << z);
+}
+
+QPointF TerrainStreamer::elevationTilePosition(double latitude, double longitude, int zoom)
+{
+    const double size = 1 << zoom;
+    const double last = std::nextafter(size, 0.0);
+    return {qBound(0.0, lonToTile(longitude == 180.0 ? -180.0 : longitude, zoom), last),
+            qBound(0.0, latToTile(latitude, zoom), last)};
 }
 
 TerrainStreamer::TerrainStreamer(QObject *parent) : QObject(parent)
@@ -634,7 +643,7 @@ static double terrariumHeight(QRgb color)
     return qRed(color) * 256.0 + qGreen(color) + qBlue(color) / 256.0 - 32768.0;
 }
 
-static double sampleElevation(const QImage &image, double x, double y)
+double TerrainStreamer::sampleTerrarium(const QImage &image, double x, double y)
 {
     // Пиксели Terrarium задают высоты в центрах ячеек.
     x = qBound(0.0, x - 0.5, double(TILE_PX - 1));
@@ -644,7 +653,7 @@ static double sampleElevation(const QImage &image, double x, double y)
     const double u = x - x0, v = y - y0;
     const double north = (1 - u) * terrariumHeight(image.pixel(x0, y0)) + u * terrariumHeight(image.pixel(x1, y0));
     const double south = (1 - u) * terrariumHeight(image.pixel(x0, y1)) + u * terrariumHeight(image.pixel(x1, y1));
-    return qMax(0.0, (1 - v) * north + v * south);
+    return (1 - v) * north + v * south;
 }
 
 void TerrainStreamer::buildTile(TTile &tile, const QImage &image, int sourceZoom)
@@ -676,7 +685,8 @@ void TerrainStreamer::buildTile(TTile &tile, const QImage &image, int sourceZoom
             if(dLon > 180.0)  dLon -= 360.0;
             if(dLon < -180.0) dLon += 360.0;
             const double z = dLon * M_PI / 180.0 * EARTH_R * cosLat0;
-            const double h = image.isNull() ? 0.0 : sampleElevation(image, sourceX + u * sourceSize, sourceY + v * sourceSize);
+            const double h = image.isNull() ? 0.0 :
+                qMax(0.0, sampleTerrarium(image, sourceX + u * sourceSize, sourceY + v * sourceSize));
             pos[i * g + j] = QVector3D(x, h, z);
         }
     }

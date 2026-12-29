@@ -5,12 +5,13 @@
 #include <QHash>
 #include <QImage>
 #include <QList>
+#include <QPointF>
 #include <QSet>
 #include <QString>
 #include <QVector>
 #include <QtGui/qopengl.h>
-
 #include <functional>
+
 #include "visualvartiles.h"
 #include "fullereneGrid.h"
 
@@ -52,6 +53,9 @@ public:
     };
     OverviewTile overviewTile(int zoom, int x, int y, bool satellite) const;
     bool isOffline() const {return offlineTiles;}
+    static constexpr double mercatorLatitudeLimit = 85.0511287798066;
+    static QPointF elevationTilePosition(double latitude, double longitude, int zoom);
+    static double sampleTerrarium(const QImage &image, double pixelX, double pixelY);
 
     //! адрес тайлов высот и снимков: {z}, {x}, {y} заменяются номерами тайла
     QString urlTemplate;

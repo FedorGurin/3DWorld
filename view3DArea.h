@@ -31,6 +31,7 @@
 #include "glm/gtx/projection.hpp"
 
 class FullereneGlobe;
+class TerrainElevationService;
 //! струтура описывающая траекторию
 typedef struct _TTrajectory
 {
@@ -158,6 +159,7 @@ public:
         setTerrainStreaming(true, lat, lon);
     }
     bool startNpuTelemetry();
+    void startTerrainQueries(const QHostAddress &address, quint16 port);
     bool loadBuildings(const QString &path);
     void showAstronomicalTime(const QDateTime &time) {setting->showAstronomicalTime(time);}
     void setLocalTileSettings(const QString &settingsFile, bool offline, const QString &elevationDirectory);
@@ -326,8 +328,6 @@ private:
     FlightDisplayData flightDisplayData() const;
     FullereneGlobe *globe = nullptr;
     bool globeNeedsTiles = true;
-    void showGlobe();
-    void openGlobe(bool fromRegionalZoom);
     bool regionalFramePending = false;
     bool drawingRegionalFrame = false;
     bool regionalZoomActive = false;
@@ -341,13 +341,16 @@ private:
     void captureRegionalFrame(float factor);
     void followObjectFromGlobe();
     void finishGlobeApproach();
+    void showGlobe();
+    void openGlobe(bool fromRegionalZoom);
     void restoreLocalView();
     void updateGlobePosition(bool center = false);
     void refreshGlobeTiles();
     void zoomFollowCamera(float factor);
+    void animateFollowDistance(float target, int duration, bool exponential);
     //! подгрузка рельефа вокруг камеры по ходу полета
     TerrainStreamer *streamer;
-    void animateFollowDistance(float target, int duration, bool exponential);
+    TerrainElevationService *terrainQueries = nullptr;
     FullereneGrid::Projection worldProjection;
     void updateWorldProjection();
     void emitProjected(const qglviewer::Vec &chart) const;

@@ -7,6 +7,8 @@
 #include <QThread>
 #include <QVector3D>
 #include <QImage>
+#include <QBitArray>
+#include <optional>
 
 
 
@@ -28,6 +30,7 @@ typedef struct
     double cellsize;//шаг сетки в градусах
     //! высоты, м: data[строка][столбец], строка 0 - северный край карты
     QVector<QVector<double> >data;
+    QVector<QBitArray> validElevation;
     //! координаты узлов в земной СК, м: x - на север, y - вверх, z - на восток
     QVector<QVector<QVector3D> > dataVectors;
     //! нормали в узлах сетки
@@ -69,6 +72,7 @@ public:
 
     //! открыть ранее сохраненную карту
     bool openTerrainMap(QString nameFile);
+    std::optional<double> elevationAt(double latitude, double longitude) const;
     //! процесс загрузки карты высот в реальном времени
     void processLoading();
     bool loadCompleate;

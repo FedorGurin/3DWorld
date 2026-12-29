@@ -2,6 +2,7 @@
 #include <QNetworkProxyFactory>
 #include <QFileInfo>
 #include "view3DArea.h"
+#include "terrainElevationService.h"
 
 int main(int argc, char *argv[])
 {
@@ -16,6 +17,8 @@ int main(int argc, char *argv[])
     QString elevationDirectory;
     bool offlineTiles = false;
     bool npu = false;
+    QHostAddress terrainQueryAddress(QHostAddress::LocalHost);
+    quint16 terrainQueryPort = TerrainElevationService::defaultPort;
     // аргументы: [файл с траекторией] [--terrain широта,долгота[,размер_км]]
     //           [--terrain-stream широта,долгота] [--record файл.rec] [--play файл.rec]
     for(int i = 1; i < argc; i++)
@@ -68,6 +71,19 @@ int main(int argc, char *argv[])
             offlineTiles = true;
         }else if (arg == QStringLiteral("--online-tiles")) {
             offlineTiles = false;
+        }else if (arg == QStringLiteral("--terrain-query-bind")) {
+            if (i + 1 >= argc || !terrainQueryAddress.setAddress(QString::fromLocal8Bit(argv[++i]))) {
+                qCritical("--terrain-query-bind requires a numeric IP address");
+                return 2;
+            }
+        }else if (arg == QStringLiteral("--terrain-query-port")) {
+            bool valid = false;
+            if (i + 1 < argc)
+                terrainQueryPort = QString::fromLocal8Bit(argv[++i]).toUShort(&valid);
+            if (!valid) {
+                qCritical("--terrain-query-port requires a UDP port from 0 to 65535");
+                return 2;
+            }
         }else if (arg == QStringLiteral("--terrain-cache")) {
             if (i + 1 >= argc) {
                 qCritical("--terrain-cache requires the Terrarium tiles directory");
@@ -84,6 +100,7 @@ int main(int argc, char *argv[])
     }
 
     area3D->setLocalTileSettings(settingsFile, offlineTiles, elevationDirectory);
+    area3D->startTerrainQueries(terrainQueryAddress, terrainQueryPort);
     if (npu && !area3D->startNpuTelemetry())
         return 1;
     area3D->show();
