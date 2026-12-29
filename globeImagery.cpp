@@ -75,13 +75,13 @@ void GlobeImagery::updateView(int body, const QVector3D &eye, float relativeZoom
             window_ = {};
             queue_.clear();
             ready_ = 0;
-            patchReady({});
+            patchReady({terrain_->imagery() ? body : -1, -1, {}, {}});
         }
         return;
     }
 
     const int minimum = body == 0 ? 3 : 0;
-    const int maximum = body == 0 ? 8 : maps[body - 1].lastLevel;
+    const int maximum = body == 0 ? 9 : maps[body - 1].lastLevel;
     const int level = qBound(minimum, minimum + int(std::floor(std::log2(qMax(relativeZoom, 0.5f) * 2))), maximum);
     const int cols = columns(body, level), rows = 1 << level;
     const double u = 0.5 + std::atan2(eye.y(), eye.x()) / (2.0 * M_PI);
@@ -226,6 +226,7 @@ void GlobeImagery::rebuildPatch()
     QPainter painter(&atlas);
     painter.setRenderHint(QPainter::SmoothPixmapTransform);
     ready_ = 0;
+    int imageZoom = -1;
     for (int y = bounds.top(); y <= bounds.bottom(); ++y) {
         for (int x = bounds.left(); x <= bounds.right(); ++x) {
             const int column = wrapped(x, cols);
@@ -236,6 +237,7 @@ void GlobeImagery::rebuildPatch()
                 const auto *tile = tiles_.object(Tile{body, z, column / scale, y / scale}.key());
                 if (!tile)
                     continue;
+                imageZoom = qMax(imageZoom, z);
                 const double w = double(tile->width()) / scale, h = double(tile->height()) / scale;
                 painter.drawImage(cell, *tile, QRectF((column % scale) * w, (y % scale) * h, w, h));
                 if (z == level)
@@ -244,7 +246,7 @@ void GlobeImagery::rebuildPatch()
         }
     }
     painter.end();
-    patchReady({body, atlas.convertToFormat(QImage::Format_RGBA8888),
+    patchReady({body, imageZoom, imageZoom >= 0 ? atlas.convertToFormat(QImage::Format_RGBA8888) : QImage(),
                 {float(bounds.x()) / cols, float(bounds.y()) / rows,
                  float(bounds.width()) / cols, float(bounds.height()) / rows}});
 }

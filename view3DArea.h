@@ -6,6 +6,7 @@
 #include <QFile>
 #include <QHash>
 #include <QElapsedTimer>
+#include <QPointF>
 #include <QVariantAnimation>
 #include <QTextStream>
 #include <QTextCodec>
@@ -236,6 +237,9 @@ private:
     int cameraToObjIndex;
     //! идентификатор объекта, к которому привязана камера (-1 - нет)
     int cameraObjId;
+    QPointF cameraPanPosition;
+    qglviewer::Vec followCameraPan;
+    void panCamera(const QPointF &delta);
     //! удаление объектов без данных через, с (0 - не удалять)
     int staleTimeoutSec;
     //! часы сцены, позиция воспроизведения записи, мс, пауза

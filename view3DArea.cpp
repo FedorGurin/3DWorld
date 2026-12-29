@@ -2052,6 +2052,33 @@ void view3DArea::shiftSkyTime(int pixels)
     setting->showAstronomicalTime(start.addSecs(qint64(pixels) * 60));
 }
 
+void view3DArea::panCamera(const QPointF &delta)
+{
+    Camera *viewCamera = camera();
+    double perPixelX, perPixelY;
+    if (viewCamera->type() == Camera::ORTHOGRAPHIC) {
+        GLdouble halfWidth, halfHeight;
+        viewCamera->getOrthoWidthHeight(halfWidth, halfHeight);
+        perPixelX = 2.0 * halfWidth / viewCamera->screenWidth();
+        perPixelY = 2.0 * halfHeight / viewCamera->screenHeight();
+    } else {
+        const double depth = cameraToThisObj ? glm::length(vecCameraInTargetSystem)
+            : std::abs(viewCamera->cameraCoordinatesOf(viewCamera->pivotPoint()).z);
+        perPixelX = perPixelY = 2.0 * std::tan(viewCamera->fieldOfView() / 2.0)
+            * qMax(1.0, depth) / viewCamera->screenHeight();
+    }
+    const Vec displacement = viewCamera->frame()->translationSensitivity()
+        * (viewCamera->rightVector() * (-delta.x() * perPixelX) + viewCamera->upVector() * (delta.y() * perPixelY));
+    const Vec oldEye = viewCamera->position();
+    const Vec newEye = oldEye + displacement;
+    if (cameraToThisObj)
+        followCameraPan += worldProjection.unproject(newEye) - worldProjection.unproject(oldEye);
+    viewCamera->setPosition(newEye);
+    if (!cameraToThisObj)
+        viewCamera->setPivotPoint(viewCamera->pivotPoint() + displacement);
+    update();
+}
+
 void view3DArea::mousePressEvent(QMouseEvent *event)
 {
     if (event->button() == Qt::MiddleButton && event->modifiers() == Qt::NoModifier) {
@@ -2060,6 +2087,8 @@ void view3DArea::mousePressEvent(QMouseEvent *event)
         event->accept();
         return;
     }
+    if (event->button() == Qt::LeftButton)
+        cameraPanPosition = event->localPos();
     QGLViewer::mousePressEvent(event);
 }
 
@@ -2073,6 +2102,13 @@ void view3DArea::mouseMoveEvent(QMouseEvent *event)
         return;
     }
     draggingSkyTime = false;
+    if ((event->buttons() & Qt::LeftButton) && !mouseGrabber() && camera()->frame()->currentMouseAction() == ROTATE) {
+        const QPointF position = event->localPos();
+        panCamera(position - cameraPanPosition);
+        cameraPanPosition = position;
+        event->accept();
+        return;
+    }
     QGLViewer::mouseMoveEvent(event);
 }
 
@@ -2280,10 +2316,20 @@ void view3DArea::drawTerra()
     if(terrainStreaming == true)
     {
         // Keep the followed area in memory when the camera moves away toward the globe.
-        const Vec chart = cameraToThisObj ? Vec(cameraToThisObj->cg_x, cameraToThisObj->cg_y, cameraToThisObj->cg_z)
-                                         : worldProjection.unproject(camera()->position());
+        const Vec eye = worldProjection.unproject(camera()->position());
+        const Vec chart = cameraToThisObj ? Vec(cameraToThisObj->cg_x, cameraToThisObj->cg_y, cameraToThisObj->cg_z) : eye;
         const Vec focus = terrainCoordinates(chart, rotMap, offsetMapX, offsetMapZ);
-        streamer->update(focus.x, focus.z);
+        double imagerySpan;
+        if (camera()->type() == Camera::ORTHOGRAPHIC) {
+            GLdouble halfWidth, halfHeight;
+            camera()->getOrthoWidthHeight(halfWidth, halfHeight);
+            imagerySpan = 2.0 * qMax(halfWidth, halfHeight);
+        } else {
+            const double height = qMax(0.0, eye.y - groundSurface(eye.x, eye.z));
+            const double fov = qMax(camera()->fieldOfView(), camera()->horizontalFieldOfView());
+            imagerySpan = 2.0 * std::tan(fov / 2.0) * height;
+        }
+        streamer->update(focus.x, focus.z, imagerySpan);
         streamer->draw();
         // земля за подгруженной областью
         const bool isWater = streamer->waterFraction() > 0.5f;
@@ -2618,7 +2664,10 @@ void view3DArea::keyPressEvent(QKeyEvent *e)
     case Qt::Key_7    : {setCameraToObject(6);break;}
     case Qt::Key_8    : {setCameraToObject(7);break;}
     case Qt::Key_9    : {setCameraToObject(8);break;}
-    case Qt::Key_Insert:{cameraToBack=true;break;}
+    case Qt::Key_Insert:
+        followCameraPan = {};
+        cameraToBack = true;
+        break;
     // управление воспроизведением записи
     case Qt::Key_P:
     {
@@ -2676,6 +2725,7 @@ void view3DArea::keyPressEvent(QKeyEvent *e)
     }
     case Qt::Key_U:
     {
+        followCameraPan = {};
         if(cameraUp==false)
         {
             cameraUp=true;
@@ -2748,6 +2798,7 @@ void view3DArea::keyPressEvent(QKeyEvent *e)
         dpsi_camera=0.0;
         dteta_camera=0.0;
         dgamma_camera=0.0;
+        followCameraPan = {};
 
         vecCameraInTargetSystem=glm::vec3(-1500,100,0);
 
@@ -2796,6 +2847,7 @@ void view3DArea::keyPressEvent(QKeyEvent *e)
 void view3DArea::setCameraToObject(int num)
 {
     cameraToBack=false;
+    followCameraPan = {};
     // камера привязывается к идентификатору объекта: номер объекта в списке
     // меняется при удалении "замолчавших" объектов
     QVector<TSendVehicleVisSimple> *list = net.getVehicleObj();
@@ -2925,8 +2977,11 @@ void view3DArea::cameraToObject()
     vecCameraInGeoSys=vec1+(vecInObj*glm::transpose(matr));
 
 
-    camera()->setPosition(worldProjection.project(Vec(vecCameraInGeoSys.x, vecCameraInGeoSys.y, vecCameraInGeoSys.z)));
-    setSceneCenter(worldProjection.project(Vec(vecCameraInGeoSys.x, 0.0, vecCameraInGeoSys.z)));
+    const Vec followEye(vecCameraInGeoSys.x, vecCameraInGeoSys.y, vecCameraInGeoSys.z);
+    const Vec pannedEye = followEye + followCameraPan;
+    const Vec projectedEye = worldProjection.project(pannedEye);
+    camera()->setPosition(projectedEye);
+    setSceneCenter(worldProjection.project(Vec(pannedEye.x, 0.0, pannedEye.z)));
 
     curGamma    = radToGrad * cameraToThisObj->gamma;
     curPsi      = radToGrad * cameraToThisObj->psi;
@@ -2961,7 +3016,9 @@ void view3DArea::cameraToObject()
 
     if (levelChase) {
         camera()->setUpVector(worldProjection.rotate(vec1.x, vec1.z, Vec(0, 1, 0)));
-        camera()->lookAt(worldProjection.project(Vec(vec1.x, vec1.y, vec1.z)));
+        // Move the chase camera and its look target by the same amount.
+        const Vec pan = projectedEye - worldProjection.project(followEye);
+        camera()->lookAt(worldProjection.project(Vec(vec1.x, vec1.y, vec1.z)) + pan);
         return;
     }
 

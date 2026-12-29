@@ -35,7 +35,7 @@ public:
     double originLat() const {return lat0;}
     double originLon() const {return lon0;}
     //! обновление набора тайлов вокруг точки (x - на север, z - на восток, м)
-    void update(double focusX, double focusZ);
+    void update(double focusX, double focusZ, double imagerySpan = 0.0);
     //! отрисовка загруженных тайлов (вызывается с контекстом OpenGL)
     void draw();
     //! удаление всех тайлов
@@ -150,7 +150,7 @@ private:
     void buildTile(TTile &tile, const QImage &image, int sourceZoom = -1);
     //! часть снимка готова
     void imagePart(TTile &tile, int part, const QImage &image);
-    void updateSasDetail(double latitude, double longitude);
+    void updateSasDetail(double latitude, double longitude, double imagerySpan);
     void pumpSasDetail();
     void drawSasDetail(int &compileBudget);
     void releaseSasDetail(const SasDetail &tile);
@@ -171,7 +171,7 @@ private:
     QList<TRequest> imageQueue;
     QHash<qint64, SasDetail> sasDetails;
     QList<qint64> sasDetailQueue;
-    int sasDetailX = -1, sasDetailY = -1, sasDetailInFlight = 0;
+    int sasDetailX = -1, sasDetailY = -1, sasDetailRadius = 1, sasDetailInFlight = 0;
     QVector<GLuint> deadLists;
     QVector<GLuint> deadTextures;
     int inFlight;

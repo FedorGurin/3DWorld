@@ -106,8 +106,12 @@ constexpr char fragmentShader[] = R"GLSL(
     uniform sampler2D atlas;
     uniform sampler2D oldPatch;
     uniform sampler2D newPatch;
+    uniform sampler2D retainedPatch;
     uniform vec4 oldBounds;
     uniform vec4 newBounds;
+    uniform vec4 retainedBounds;
+    uniform bool retainedAboveOld;
+    uniform bool retainedAboveNew;
     uniform float patchFade;
     uniform float gridOpacity;
     uniform vec3 lightDirection;
@@ -116,16 +120,27 @@ constexpr char fragmentShader[] = R"GLSL(
     uniform bool geographicMap;
     varying vec3 direction;
     varying vec3 baseColor;
-    vec3 region(sampler2D patch, vec4 bounds, vec2 uv, vec3 base) {
+    vec4 region(sampler2D patch, vec4 bounds, vec2 uv) {
         if (bounds.z <= 0.0)
-            return base;
+            return vec4(0.0);
         vec2 p = vec2(mod(uv.x - bounds.x, 1.0), uv.y - bounds.y) / bounds.zw;
         if (any(lessThan(p, vec2(0.0))) || any(greaterThan(p, vec2(1.0))))
-            return base;
+            return vec4(0.0);
         vec4 sampleColor = texture2D(patch, p);
         vec2 edge = smoothstep(vec2(0.0), vec2(0.035), min(p, 1.0 - p));
         float coverage = (bounds.z >= 1.0 ? 1.0 : edge.x) * (bounds.w >= 1.0 ? 1.0 : edge.y);
-        return mix(base, sampleColor.rgb, sampleColor.a * coverage);
+        return vec4(sampleColor.rgb, sampleColor.a * coverage);
+    }
+    vec3 over(vec3 base, vec4 patch) {
+        return mix(base, patch.rgb, patch.a);
+    }
+    vec3 patchColor(vec2 uv, vec3 base) {
+        vec4 retained = region(retainedPatch, retainedBounds, uv);
+        vec4 previous = region(oldPatch, oldBounds, uv);
+        vec4 next = region(newPatch, newBounds, uv);
+        vec3 oldColor = retainedAboveOld ? over(over(base, previous), retained) : over(over(base, retained), previous);
+        vec3 newColor = retainedAboveNew ? over(over(base, next), retained) : over(over(base, retained), next);
+        return mix(oldColor, newColor, patchFade);
     }
     void main() {
         if (drawGrid) {
@@ -140,15 +155,14 @@ constexpr char fragmentShader[] = R"GLSL(
             float latitude = 0.5 - asin(clamp(normal.z, -1.0, 1.0)) / (tau * 0.5);
             vec2 uv = vec2(longitude, latitude);
             color = texture2D(atlas, uv).rgb;
-            color = mix(region(oldPatch, oldBounds, uv, color), region(newPatch, newBounds, uv, color), patchFade);
+            color = patchColor(uv, color);
         } else if (abs(normal.z) < 0.99627208) {
             // Web Mercator has no tiles beyond about 85 degrees latitude.
             float latitude = 0.5 - log((1.0 + normal.z) / (1.0 - normal.z)) / (2.0 * tau);
             vec2 uv = vec2(longitude, latitude);
             vec4 image = texture2D(atlas, uv);
             float coverage = 1.0 - smoothstep(0.994, 0.99627208, abs(normal.z));
-            vec3 mapped = mix(color, image.rgb, image.a);
-            mapped = mix(region(oldPatch, oldBounds, uv, mapped), region(newPatch, newBounds, uv, mapped), patchFade);
+            vec3 mapped = patchColor(uv, mix(color, image.rgb, image.a));
             color = mix(color, mapped, coverage);
         }
         float light = ambient + (1.0 - ambient) * max(0.0, dot(normal, lightDirection));
@@ -195,6 +209,13 @@ struct SatelliteMarker {
 QVector3D vector(const glm::dvec3 &p)
 {
     return {float(p.x), float(p.y), float(p.z)};
+}
+
+bool patchesOverlap(const QVector4D &a, const QVector4D &b)
+{
+    const QRectF first(a.x(), a.y(), a.z(), a.w()), second(b.x(), b.y(), b.z(), b.w());
+    return first.intersects(second) || first.intersects(second.translated(-1, 0)) ||
+           first.intersects(second.translated(1, 0));
 }
 
 } // namespace
@@ -302,6 +323,13 @@ public:
 
     void setPatch(GlobeImagery::Patch patch)
     {
+        if (patch.body != retainedPatch_.body)
+            retainedPatch_ = {};
+        if (patch_.body == patch.body && patch_.imageZoom > patch.imageZoom &&
+            (patch_.imageZoom >= retainedPatch_.imageZoom || !patchesOverlap(patch_.bounds, retainedPatch_.bounds))) {
+            retainedPatch_ = patch_;
+            retainedPatchDirty_ = true;
+        }
         std::swap(oldPatch_, patch_);
         std::swap(oldDetailTexture_, detailTexture_);
         patch_ = std::move(patch);
@@ -467,10 +495,11 @@ protected:
             uploadTexture(textures_[i], QImage(QString::fromLatin1(bodies[i].map)).convertToFormat(QImage::Format_RGBA8888));
         oldDetailTexture_ = textures_[bodies.size()];
         detailTexture_ = textures_[bodies.size() + 1];
+        retainedDetailTexture_ = textures_[bodies.size() + 2];
         if (!oldPatch_.image.isNull())
             uploadTexture(oldDetailTexture_, oldPatch_.image, false);
         initializeStars();
-        geometryDirty_ = atlasDirty_ = patchDirty_ = true;
+        geometryDirty_ = atlasDirty_ = patchDirty_ = retainedPatchDirty_ = true;
     }
 
     void paintGL() override
@@ -535,10 +564,16 @@ protected:
             uploadTexture(detailTexture_, patch_.image, false);
             patchDirty_ = false;
         }
+        if (retainedPatchDirty_) {
+            uploadTexture(retainedDetailTexture_, retainedPatch_.image, false, true);
+            retainedPatchDirty_ = false;
+        }
         glActiveTexture(GL_TEXTURE1);
         glBindTexture(GL_TEXTURE_2D, oldDetailTexture_);
         glActiveTexture(GL_TEXTURE2);
         glBindTexture(GL_TEXTURE_2D, detailTexture_);
+        glActiveTexture(GL_TEXTURE3);
+        glBindTexture(GL_TEXTURE_2D, retainedDetailTexture_);
         glActiveTexture(GL_TEXTURE0);
         glEnable(GL_DEPTH_TEST);
         glDepthFunc(GL_LESS);
@@ -547,6 +582,7 @@ protected:
         shader_->setUniformValue("atlas", 0);
         shader_->setUniformValue("oldPatch", 1);
         shader_->setUniformValue("newPatch", 2);
+        shader_->setUniformValue("retainedPatch", 3);
         shader_->setUniformValue("patchFade", patchFade);
         shader_->setUniformValue("reliefScale", reliefScale);
 
@@ -581,6 +617,9 @@ protected:
             shader_->setUniformValue("geographicMap", !earth);
             shader_->setUniformValue("oldBounds", oldPatch_.body == i ? oldPatch_.bounds : QVector4D());
             shader_->setUniformValue("newBounds", patch_.body == i ? patch_.bounds : QVector4D());
+            shader_->setUniformValue("retainedBounds", retainedPatch_.body == i ? retainedPatch_.bounds : QVector4D());
+            shader_->setUniformValue("retainedAboveOld", retainedPatch_.imageZoom > oldPatch_.imageZoom);
+            shader_->setUniformValue("retainedAboveNew", retainedPatch_.imageZoom > patch_.imageZoom);
             shader_->setUniformValue("drawGrid", false);
             drawBuffer(triangleBuffer_, GL_TRIANGLES, triangles_.size());
             const float gridOpacity = 0.31f * (1.0f - smoothStep(2.0f, 6.0f, zoom_ * body.radius));
@@ -820,17 +859,19 @@ private:
         animation_.start();
     }
 
-    void uploadTexture(GLuint texture, const QImage &map, bool repeat = true)
+    void uploadTexture(GLuint texture, const QImage &map, bool repeat = true, bool mipmapped = false)
     {
         if (map.isNull())
             return;
         glBindTexture(GL_TEXTURE_2D, texture);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, repeat ? GL_REPEAT : GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, mipmapped ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, map.width(), map.height(), 0, GL_RGBA, GL_UNSIGNED_BYTE,
                      map.constBits());
+        if (mipmapped)
+            glGenerateMipmap(GL_TEXTURE_2D);
     }
 
     void paintOrbits(QPainter &painter, const QVector3D &eye,
@@ -1023,10 +1064,10 @@ private:
     bool grid_ = true;
     bool geometryDirty_ = false;
     bool atlasDirty_ = true;
-    std::array<GLuint, bodies.size() + 2> textures_{};
-    GLuint oldDetailTexture_ = 0, detailTexture_ = 0;
-    GlobeImagery::Patch oldPatch_, patch_;
-    bool patchDirty_ = true;
+    std::array<GLuint, bodies.size() + 3> textures_{};
+    GLuint oldDetailTexture_ = 0, detailTexture_ = 0, retainedDetailTexture_ = 0;
+    GlobeImagery::Patch oldPatch_, patch_, retainedPatch_;
+    bool patchDirty_ = true, retainedPatchDirty_ = true;
     QElapsedTimer patchClock_;
     std::unique_ptr<QOpenGLShaderProgram> shader_, starShader_;
     QOpenGLBuffer triangleBuffer_, edgeBuffer_, starBuffer_;

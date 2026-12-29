@@ -37,9 +37,11 @@ static const float SKIRT_DEPTH = 300.0f;
 //! разница уровней детализации ближнего и дальнего слоев (4x4 тайла в одном)
 static const int LEVEL_ZOOM_STEP = 2;
 static const int MAX_PARENT_LEVELS = 4;
-// Keep native XYZ z18 pixels in a bounded 3×3 patch near the flight.
+// Keep native XYZ z18 pixels around the flight at a bounded memory cost.
 static constexpr int SAS_DETAIL_ZOOM = 16;
 static constexpr int SAS_DETAIL_WORKERS = 2;
+static constexpr int SAS_RETAINED_TILES = 9;
+static constexpr int SAS_DETAIL_TILE_LIMIT = 28;
 
 static double tileToLon(double tx, int z)
 {
@@ -228,6 +230,7 @@ void TerrainStreamer::clear()
     sasDetails.clear();
     sasDetailQueue.clear();
     sasDetailX = sasDetailY = -1;
+    sasDetailRadius = 1;
     lastStatus.clear();
     heightError.clear();
     for (QNetworkReply *reply : manager->findChildren<QNetworkReply *>()) {
@@ -371,36 +374,58 @@ bool TerrainStreamer::groundHeight(double x, double z, double &height, bool incl
     return false;
 }
 
-void TerrainStreamer::update(double focusX, double focusZ)
+void TerrainStreamer::update(double focusX, double focusZ, double imagerySpan)
 {
     const auto [lat, lon] = projection.geographic(focusX, focusZ);
     for(int l = 0; l < levels.size(); l++)
         updateLevel(l, qBound(-84.0, lat, 84.0), lon);
     if (imageryEnabled && visualVarTiles.usesSasCache())
-        updateSasDetail(qBound(-84.0, lat, 84.0), lon);
+        updateSasDetail(qBound(-84.0, lat, 84.0), lon, imagerySpan);
     pump();
 }
 
-void TerrainStreamer::updateSasDetail(double latitude, double longitude)
+void TerrainStreamer::updateSasDetail(double latitude, double longitude, double imagerySpan)
 {
     const auto center = elevationTilePosition(latitude, longitude, SAS_DETAIL_ZOOM);
     const int cx = int(center.x()), cy = int(center.y());
-    if (cx == sasDetailX && cy == sasDetailY)
+    const int count = 1 << SAS_DETAIL_ZOOM;
+    const double tileWidth = 2.0 * M_PI * EARTH_R * std::cos(latitude * M_PI / 180.0) / count;
+    const int radius = imagerySpan > tileWidth * (sasDetailRadius == 2 ? 1.8 : 2.5) ? 2 : 1;
+    if (cx == sasDetailX && cy == sasDetailY && radius == sasDetailRadius)
         return;
     sasDetailX = cx;
     sasDetailY = cy;
-    const int count = 1 << SAS_DETAIL_ZOOM;
+    sasDetailRadius = radius;
+    const int parentShift = SAS_DETAIL_ZOOM - levels[0].zoom;
     sasDetailQueue.clear();
+    QVector<QPair<int, qint64>> retained;
     for (auto it = sasDetails.begin(); it != sasDetails.end();) {
-        const int dx = std::abs(it->x - cx);
-        if (qMin(dx, count - dx) > 1 || std::abs(it->y - cy) > 1) {
+        const int separation = std::abs(it->x - cx);
+        const int dx = qMin(separation, count - separation), dy = std::abs(it->y - cy);
+        if (dx <= radius && dy <= radius) {
+            ++it;
+        } else if ((it->texture || !it->image.isNull()) &&
+                   levels[0].tiles.contains(key(it->x >> parentShift, it->y >> parentShift))) {
+            retained.append({dx * dx + dy * dy, it.key()});
+            ++it;
+        } else {
             releaseSasDetail(*it);
             it = sasDetails.erase(it);
-        } else {
-            ++it;
         }
     }
-    const QPoint offsets[] = {{0, 0}, {-1, 0}, {1, 0}, {0, -1}, {0, 1}, {-1, -1}, {1, 1}, {-1, 1}, {1, -1}};
+    // Previously loaded detail still covers part of the view when the focus moves.
+    std::sort(retained.begin(), retained.end());
+    const int side = 1 + 2 * radius;
+    const int retain = qMin(SAS_RETAINED_TILES, SAS_DETAIL_TILE_LIMIT - side * side);
+    for (int i = retain; i < retained.size(); ++i)
+        releaseSasDetail(sasDetails.take(retained[i].second));
+    QVector<QPoint> offsets;
+    for (int y = -radius; y <= radius; ++y)
+        for (int x = -radius; x <= radius; ++x)
+            offsets.append({x, y});
+    std::sort(offsets.begin(), offsets.end(), [](const QPoint &a, const QPoint &b) {
+        return a.manhattanLength() < b.manhattanLength();
+    });
     for (const auto &offset : offsets) {
         const int x = (cx + offset.x() + count) % count;
         const int y = cy + offset.y();

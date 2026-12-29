@@ -18,6 +18,7 @@ class GlobeImagery : public QObject {
 public:
     struct Patch {
         int body = -1;
+        int imageZoom = -1;
         QImage image;
         QVector4D bounds; // normalized longitude, map row, width and height
     };
