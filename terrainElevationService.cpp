@@ -12,6 +12,11 @@
 #include <cmath>
 #include <limits>
 #include <utility>
+#ifdef Q_OS_LINUX
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <cstring>
+#endif
 
 namespace {
 constexpr int terrainZoom = 11;
@@ -19,6 +24,43 @@ constexpr int tileSize = 256;
 constexpr int maxDatagram = 512;
 constexpr int maxTileRequests = 6;
 constexpr int maxSubscribers = 24;
+
+void writeReply(QUdpSocket &socket, const QNetworkDatagram &reply)
+{
+#ifdef Q_OS_LINUX
+    const auto source = reply.senderAddress();
+    const auto destination = reply.destinationAddress();
+    if (source.protocol() == QAbstractSocket::IPv4Protocol &&
+        destination.protocol() == QAbstractSocket::IPv4Protocol) {
+        // Linux takes the IPv4 source address from ipi_spec_dst. Qt 5 fills ipi_addr instead.
+        sockaddr_in peer{};
+        peer.sin_family = AF_INET;
+        peer.sin_addr.s_addr = htonl(destination.toIPv4Address());
+        peer.sin_port = htons(quint16(reply.destinationPort()));
+
+        QByteArray payload = reply.data();
+        iovec buffer{payload.data(), size_t(payload.size())};
+        alignas(cmsghdr) char control[CMSG_SPACE(sizeof(in_pktinfo))]{};
+        msghdr message{};
+        message.msg_name = &peer;
+        message.msg_namelen = sizeof(peer);
+        message.msg_iov = &buffer;
+        message.msg_iovlen = 1;
+        message.msg_control = control;
+        message.msg_controllen = sizeof(control);
+        auto *header = CMSG_FIRSTHDR(&message);
+        header->cmsg_level = IPPROTO_IP;
+        header->cmsg_type = IP_PKTINFO;
+        header->cmsg_len = CMSG_LEN(sizeof(in_pktinfo));
+        in_pktinfo info{};
+        info.ipi_spec_dst.s_addr = htonl(source.toIPv4Address());
+        std::memcpy(CMSG_DATA(header), &info, sizeof(info));
+        ::sendmsg(int(socket.socketDescriptor()), &message, 0);
+        return;
+    }
+#endif
+    socket.writeDatagram(reply);
+}
 }
 
 TerrainElevationService::TerrainElevationService(TerrainStreamer *tiles, const View3DTerrain *grid, QObject *parent)
@@ -195,5 +237,5 @@ void TerrainElevationService::send(const Query &query, const QString &status, QJ
     fields.insert(QStringLiteral("op"), QStringLiteral("terrain.height"));
     fields.insert(QStringLiteral("status"), status);
     // Use the local address that received the query so connected UDP clients accept the reply.
-    socket_.writeDatagram(query.datagram.makeReply(QJsonDocument(fields).toJson(QJsonDocument::Compact)));
+    writeReply(socket_, query.datagram.makeReply(QJsonDocument(fields).toJson(QJsonDocument::Compact)));
 }
