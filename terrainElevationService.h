@@ -5,6 +5,7 @@
 #include <QImage>
 #include <QJsonObject>
 #include <QNetworkAccessManager>
+#include <QNetworkDatagram>
 #include <QUdpSocket>
 #include <QVector>
 
@@ -20,8 +21,7 @@ public:
 
 private:
     struct Query {
-        QHostAddress sender;
-        quint16 port;
+        QNetworkDatagram datagram;
         QJsonObject response;
         double latitude = 0.0, longitude = 0.0;
     };

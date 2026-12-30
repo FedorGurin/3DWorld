@@ -5,7 +5,6 @@
 #include <QFileInfo>
 #include <QFutureWatcher>
 #include <QJsonDocument>
-#include <QNetworkDatagram>
 #include <QNetworkReply>
 #include <QSaveFile>
 #include <QTimer>
@@ -64,7 +63,7 @@ void TerrainElevationService::receiveQuery(const QNetworkDatagram &datagram)
         return;
     const auto payload = datagram.data();
     const QJsonObject request = payload.size() <= maxDatagram ? QJsonDocument::fromJson(payload).object() : QJsonObject();
-    Query query{datagram.senderAddress(), quint16(datagram.senderPort()), {}};
+    Query query{datagram, {}};
     const auto id = request.value(QStringLiteral("id"));
     if (id.isDouble() || (id.isString() && id.toString().size() <= 64))
         query.response.insert(QStringLiteral("id"), id);
@@ -195,5 +194,6 @@ void TerrainElevationService::send(const Query &query, const QString &status, QJ
         fields.insert(it.key(), it.value());
     fields.insert(QStringLiteral("op"), QStringLiteral("terrain.height"));
     fields.insert(QStringLiteral("status"), status);
-    socket_.writeDatagram(QJsonDocument(fields).toJson(QJsonDocument::Compact), query.sender, query.port);
+    // Use the local address that received the query so connected UDP clients accept the reply.
+    socket_.writeDatagram(query.datagram.makeReply(QJsonDocument(fields).toJson(QJsonDocument::Compact)));
 }
