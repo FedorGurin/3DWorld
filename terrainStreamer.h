@@ -178,6 +178,7 @@ private:
     //! освобождение ресурсов OpenGL (откладывается до отрисовки)
     void releaseTile(TTile &tile);
     void releaseGeometry(TTile &tile);
+    void uploadTileTexture(TTile &tile, int &compileBudget);
     //! отрисовка тайла (блоки, закрытые тайлами ближнего уровня, пропускаются)
     void drawTile(TTile &tile, const QSet<qint64> *covered, int &compileBudget);
 

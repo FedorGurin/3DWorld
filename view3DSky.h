@@ -18,7 +18,7 @@ public:
     void drawDome(const qglviewer::Vec &cameraPos, float radius, const FullereneGrid::Projection &projection);
     //! отрисовка слоя облаков (после непрозрачных объектов сцены)
     void drawClouds(const qglviewer::Vec &cameraPos, float radius, double time,
-                    const FullereneGrid::Projection &projection);
+                    const FullereneGrid::Projection &projection, float opacity);
     //! цвет неба в направлении с заданным синусом угла места
     glm::vec3 skyColor(float sinElevation, float altitude, float sunward = 0.0f) const;
     //! направление на солнце в земной СК (единичный вектор)

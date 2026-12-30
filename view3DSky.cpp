@@ -337,9 +337,9 @@ void View3DSky::drawSun(float radius) const
 }
 
 void View3DSky::drawClouds(const qglviewer::Vec &sceneCamera, float radius, double time,
-                          const FullereneGrid::Projection &projection)
+                          const FullereneGrid::Projection &projection, float opacity)
 {
-    if(clouds == false || cloudTexture == 0)
+    if (!clouds || cloudTexture == 0 || opacity <= 0.0f)
         return;
 
     const int rings  = 20;
@@ -369,8 +369,8 @@ void View3DSky::drawClouds(const qglviewer::Vec &sceneCamera, float radius, doub
     {
         float r0 = radius * i / rings;
         float r1 = radius * (i + 1) / rings;
-        float a0 = 1.0f - smooth(float(i) / rings);
-        float a1 = 1.0f - smooth(float(i + 1) / rings);
+        float a0 = opacity * (1.0f - smooth(float(i) / rings));
+        float a1 = opacity * (1.0f - smooth(float(i + 1) / rings));
         glBegin(GL_QUAD_STRIP);
         for(int j = 0; j <= slices; j++)
         {

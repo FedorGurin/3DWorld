@@ -265,7 +265,6 @@ private:
     //! признак отрисовки вертикальных линий
     bool vertLine;
     bool groundTrack = true;
-    double backgroundElevation() const;
     double groundSurface(double x, double z, bool *hasElevation = nullptr) const;
     //! признак отрисовки информации в основном окне
     bool info;
@@ -404,7 +403,6 @@ private:
     int terrainListVersion;
     //! цвет и высота земли за пределами карты (по краю карты)
     float outerGroundColor[3];
-    float outerGroundHeight;
     //! отрисовка света
     qglviewer::ManipulatedFrame* light1;
 

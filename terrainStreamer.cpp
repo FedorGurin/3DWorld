@@ -653,7 +653,7 @@ void TerrainStreamer::updateLevel(int levelIndex, double lat, double lon)
     }
     std::sort(missing.begin(), missing.end(),
               [](const QPair<int, qint64> &a, const QPair<int, qint64> &b) {return a.first < b.first;});
-    QList<TRequest> heights, images;
+    QList<TRequest> heights, images, overviewParts;
     QHash<QString, QImage> cachedPreviews;
     for(const auto &m : missing)
     {
@@ -687,8 +687,10 @@ void TerrainStreamer::updateLevel(int levelIndex, double lat, double lon)
                     buildTile(t, {});
                 break;
             }
+            // Load the broad view under the cursor before the surrounding sharp tiles.
+            auto &parts = levelIndex != 0 && t.x == cx && t.y == cy ? overviewParts : images;
             for(int p = 0; p < 4; p++)
-                images.append({levelIndex, m.second, p});
+                parts.append({levelIndex, m.second, p});
         }
     }
     // ближний слой - в начало очереди: он важнее дальнего
@@ -699,7 +701,7 @@ void TerrainStreamer::updateLevel(int levelIndex, double lat, double lon)
     }else
     {
         heightQueue += heights;
-        imageQueue  += images;
+        imageQueue = overviewParts + imageQueue + images;
     }
 }
 
@@ -1036,7 +1038,7 @@ GLuint TerrainStreamer::compileRegion(const TTile &tile, const QVector<Projected
         }
         glEnd();
     }
-    if (detail) {
+    if (detail || tile.elevationZoom < 0) {
         glEndList();
         return list;
     }
@@ -1092,39 +1094,57 @@ static GLuint uploadTerrainTexture(const QImage &image)
     return texture;
 }
 
+void TerrainStreamer::uploadTileTexture(TTile &tile, int &compileBudget)
+{
+    if (compileBudget <= 0)
+        return;
+    if (tile.imagePending == 0 && !tile.image.isNull() && (!tile.texture || tile.previewTexture)) {
+        if (tile.texture)
+            glDeleteTextures(1, &tile.texture);
+        tile.texture = uploadTerrainTexture(tile.image);
+        tile.previewTexture = false;
+        tile.image = tile.preview = {};
+        --compileBudget;
+    } else if (!tile.texture && !tile.preview.isNull()) {
+        tile.texture = uploadTerrainTexture(tile.preview);
+        tile.previewTexture = true;
+        tile.opaqueImage = !tile.preview.hasAlphaChannel();
+        tile.preview = {};
+        --compileBudget;
+    }
+}
+
 void TerrainStreamer::drawTile(TTile &tile, const QSet<qint64> *covered, int &compileBudget)
 {
-    if(tile.g == 0)
+    if (tile.g == 0)
         return;
-    if(tile.listColor.isEmpty())
-    {
-        if(compileBudget <= 0)
+    if (tile.listColor.isEmpty()) {
+        if (compileBudget <= 0)
             return;
         compileTile(tile, false);
-        compileBudget--;
+        --compileBudget;
     }
-    // снимок загружен - создаем текстуру и вариант геометрии с текстурными координатами
-    if (imageryEnabled && compileBudget > 0) {
-        if (tile.imagePending == 0 && !tile.image.isNull() && (!tile.texture || tile.previewTexture)) {
-            if (tile.texture)
-                glDeleteTextures(1, &tile.texture);
-            tile.texture = uploadTerrainTexture(tile.image);
-            tile.previewTexture = false;
-            tile.image = tile.preview = {};
-            --compileBudget;
-        } else if (!tile.texture && !tile.preview.isNull()) {
-            tile.texture = uploadTerrainTexture(tile.preview);
-            tile.previewTexture = true;
-            tile.opaqueImage = !tile.preview.hasAlphaChannel();
-            tile.preview = {};
+
+    const TTile *parentRaster = nullptr;
+    const int subdivisions = levels.last().blocks;
+    if (imageryEnabled) {
+        uploadTileTexture(tile, compileBudget);
+        if (tile.level == 0 && (!tile.texture || !tile.opaqueImage)) {
+            auto &parents = levels.last().tiles;
+            const auto parent = parents.find(key(tile.x / subdivisions, tile.y / subdivisions));
+            if (parent != parents.end()) {
+                uploadTileTexture(*parent, compileBudget);
+                if (parent->texture)
+                    parentRaster = &*parent;
+            }
+        }
+        if ((tile.texture || parentRaster) && tile.listTex.isEmpty() && compileBudget > 0) {
+            compileTile(tile, true);
             --compileBudget;
         }
     }
-    if (imageryEnabled && tile.texture != 0 && tile.listTex.isEmpty() && compileBudget > 0) {
-        compileTile(tile, true);
-        --compileBudget;
-    }
-    const bool textured = imageryEnabled && tile.texture != 0 && tile.listTex.isEmpty() == false;
+    const bool textured = imageryEnabled && tile.texture && !tile.listTex.isEmpty();
+    const bool inherited = parentRaster && !tile.listTex.isEmpty();
     const auto drawBlocks = [&](const QVector<GLuint> &lists) {
         const int blocks = levels[tile.level].blocks;
         for (int i = 0; i < blocks; ++i) {
@@ -1135,18 +1155,33 @@ void TerrainStreamer::drawTile(TTile &tile, const QSet<qint64> *covered, int &co
             }
         }
     };
-    if (!textured || !tile.opaqueImage)
+    if (!(textured && tile.opaqueImage) && !(inherited && parentRaster->opaqueImage))
         drawBlocks(tile.listColor);
-    if (textured) {
-        glPushAttrib(GL_ENABLE_BIT | GL_COLOR_BUFFER_BIT);
+    if (textured || inherited) {
+        glPushAttrib(GL_ENABLE_BIT | GL_COLOR_BUFFER_BIT | GL_TRANSFORM_BIT);
         glEnable(GL_TEXTURE_2D);
-        glBindTexture(GL_TEXTURE_2D, tile.texture);
         glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
-        if (!tile.opaqueImage) {
-            glEnable(GL_BLEND);
-            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        if (inherited) {
+            // A sharper mesh can arrive before its image, especially with no DEM.
+            // Use the matching quadrant of the broad raster on that same mesh.
+            glMatrixMode(GL_TEXTURE);
+            glPushMatrix();
+            const float uvScale = 1.0f / subdivisions;
+            glTranslatef((tile.x % subdivisions) * uvScale, (tile.y % subdivisions) * uvScale, 0.0f);
+            glScalef(uvScale, uvScale, 1.0f);
+            if (!parentRaster->opaqueImage)
+                glEnable(GL_BLEND);
+            glBindTexture(GL_TEXTURE_2D, parentRaster->texture);
+            drawBlocks(tile.listTex);
+            glPopMatrix();
         }
-        drawBlocks(tile.listTex);
+        if (textured) {
+            if (!tile.opaqueImage)
+                glEnable(GL_BLEND);
+            glBindTexture(GL_TEXTURE_2D, tile.texture);
+            drawBlocks(tile.listTex);
+        }
         glBindTexture(GL_TEXTURE_2D, 0);
         glPopAttrib();
     }

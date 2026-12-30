@@ -29,6 +29,7 @@
 #include <QFileInfo>
 #include <QSettings>
 #include <QStandardPaths>
+#include <QSurfaceFormat>
 #include <QTimer>
 #include "terrainColor.h"
 
@@ -222,6 +223,10 @@ static TerrainGridPlacement placeTerrainGrid(const TASCII_MAP &map, const Terrai
 
 view3DArea::view3DArea():QGLViewer()
 {
+    QSurfaceFormat surface = format();
+    surface.setStencilBufferSize(qMax(8, surface.stencilBufferSize()));
+    setFormat(surface);
+
     followZoom_.setStartValue(0.0f);
     followZoom_.setEndValue(1.0f);
     connect(&followZoom_, &QVariantAnimation::valueChanged, this, [this](const QVariant &value) {
@@ -249,7 +254,6 @@ view3DArea::view3DArea():QGLViewer()
     terrainListTex     = 0;
     terrainTextureVersion = -1;
     outerGroundColor[0] = 0.3f; outerGroundColor[1] = 0.5f; outerGroundColor[2] = 0.25f;
-    outerGroundHeight   = -50.0f;
     curIdMan = 0;
     resize(800,600);
     cameraToThisObj = nullptr;
@@ -995,9 +999,8 @@ void view3DArea::updateSceneBounds()
     sceneCameraChart = worldProjection.unproject(view->position());
     const double ground = groundSurface(sceneCameraChart.x, sceneCameraChart.z);
     const double clearance = qMax(0.0, sceneCameraChart.y - ground);
-    const double background = terra ? backgroundElevation() : 0.0;
-    const double groundRadius = FullereneGrid::earthRadius + background;
-    const double height = qMax(0.0, sceneCameraChart.y - background);
+    const double groundRadius = FullereneGrid::earthRadius;
+    const double height = qMax(0.0, sceneCameraChart.y);
     sceneHorizon = std::sqrt(height * (2.0 * groundRadius + height));
     const double horizonArc = groundRadius * std::atan2(sceneHorizon, groundRadius);
 
@@ -1166,11 +1169,6 @@ void view3DArea::drawGrid(double d)
     glPopAttrib();
 }
 
-double view3DArea::backgroundElevation() const
-{
-    return terrainStreaming || terrain->loadCompleate ? outerGroundHeight : -50.0;
-}
-
 double view3DArea::groundSurface(double x, double z, bool *hasElevation) const
 {
     if (hasElevation)
@@ -1184,7 +1182,7 @@ double view3DArea::groundSurface(double x, double z, bool *hasElevation) const
         const bool found = streamer->groundHeight(point.x, point.z, height, hasElevation == nullptr);
         if (hasElevation)
             *hasElevation = found;
-        return found ? height : outerGroundHeight;
+        return found ? height : 0.0;
     }
 
     if (!terrain->loadCompleate)
@@ -1195,17 +1193,20 @@ double view3DArea::groundSurface(double x, double z, bool *hasElevation) const
     const QVector3D &nw = map.dataVectors.first().first();
     const QVector3D &se = map.dataVectors.last().last();
     if (se.z() <= nw.z() || nw.x() <= se.x())
-        return outerGroundHeight;
+        return 0.0;
     const double col = ((point.z - grid.z) / grid.eastScale - nw.z()) / (se.z() - nw.z()) * (map.ncols - 1);
     const double row = (nw.x() - (point.x - grid.x)) / (nw.x() - se.x()) * (map.nrows - 1);
     if (row < 0.0 || col < 0.0 || row > map.nrows - 1 || col > map.ncols - 1)
-        return outerGroundHeight;
+        return 0.0;
     const int i = qMin(int(row), int(map.nrows - 2)), j = qMin(int(col), int(map.ncols - 2));
     const double u = col - j, v = row - i;
     const double a = map.data[i][j], b = map.data[i][j + 1];
     const double c = map.data[i + 1][j], d = map.data[i + 1][j + 1];
-    if (hasElevation)
-        *hasElevation = true;
+    if (hasElevation) {
+        const double lat = map.yllcorner + (map.nrows - 1 - row) * map.cellsize;
+        const double lon = map.xllcorner + col * map.cellsize;
+        *hasElevation = terrain->elevationAt(lat, lon).has_value();
+    }
     return u + v <= 1.0 ? a + u * (b - a) + v * (c - a)
                          : d + (1.0 - u) * (c - d) + (1.0 - v) * (b - d);
 }
@@ -2165,9 +2166,9 @@ std::optional<double> view3DArea::terrainRayDistance(const Vec &origin, const Ve
     if (towardCenter <= 0.0)
         return std::nullopt;
 
-    double elevation = backgroundElevation();
+    double elevation = 0.0;
     std::optional<double> distance;
-    // Start with the reference sphere and refine the intersection with the loaded DEM.
+    // Start on the same zero-height sphere as the overview raster and flat tiles.
     for (int i = 0; i < 3; ++i) {
         const double radius = FullereneGrid::earthRadius + elevation;
         const double discriminant = towardCenter * towardCenter + radius * radius - fromCenter.squaredNorm();
@@ -2415,8 +2416,18 @@ void view3DArea::drawStateLine(double sceneRange)
 
     if (terra && terrainStreaming) {
         const int target = streamer->tileZoom(), visible = streamer->displayedTileZoom();
-        flight << (visible >= 0 && visible != target ? tr("Тайлы z%1 → z%2").arg(visible).arg(target)
-                                                     : tr("Тайлы z%1").arg(target));
+        if (visible < 0)
+            flight << tr("Тайлы z%1 · нет покрытия в центре").arg(target);
+        else if (visible != target)
+            flight << tr("Тайлы z%1 → z%2").arg(visible).arg(target);
+        else
+            flight << tr("Тайлы z%1").arg(target);
+        if (!cameraToThisObj) {
+            bool hasElevation;
+            const double height = groundSurface(sceneCameraChart.x, sceneCameraChart.z, &hasElevation);
+            flight << (hasElevation ? tr("Рельеф под камерой %1 м").arg(qRound(height))
+                                    : tr("Под камерой нет данных высот"));
+        }
         if (!streamer->loadingStatus().isEmpty())
             flight << streamer->loadingStatus();
     } else {
@@ -2533,7 +2544,19 @@ void view3DArea::drawVecLine()
 // отрисовка земли
 void view3DArea::drawTerra()
 {
-    glPushAttrib(GL_ENABLE_BIT | GL_LIGHTING_BIT | GL_FOG_BIT | GL_TEXTURE_BIT);
+    glPushAttrib(GL_ENABLE_BIT | GL_LIGHTING_BIT | GL_FOG_BIT | GL_TEXTURE_BIT |
+                 GL_STENCIL_BUFFER_BIT | GL_POLYGON_BIT);
+    // Mark terrain coverage so the zero-height overview only fills uncovered pixels.
+    GLint stencilBits = 0;
+    glGetIntegerv(GL_STENCIL_BITS, &stencilBits);
+    if (stencilBits > 0) {
+        glEnable(GL_STENCIL_TEST);
+        glStencilMask(1);
+        glClearStencil(0);
+        glClear(GL_STENCIL_BUFFER_BIT);
+        glStencilFunc(GL_ALWAYS, 1, 1);
+        glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+    }
     // воздушная дымка: дальний рельеф растворяется в цвете горизонта
     // (если туман не включен в настройках)
     if(sky == true && fog == false)
@@ -2599,8 +2622,6 @@ void view3DArea::drawTerra()
         // земля за подгруженной областью
         const bool isWater = streamer->waterFraction() > 0.5f;
         terrainColor(isWater ? 0.0f : 150.0f, 1.0f, outerGroundColor);
-        // Keep the background plane below the rendered tiles, including sea level.
-        outerGroundHeight = -50.0f;
     } else if (terrain->loadCompleate) {
         // рельеф не меняется между кадрами - формируем список отображения
         // заново только после загрузки новой карты
@@ -2628,7 +2649,6 @@ void view3DArea::drawTerra()
                 }
                 const bool isWater = water * 2 > count;
                 terrainColor(isWater ? 0.0f : float(sumH / qMax(count, 1)), 1.0f, outerGroundColor);
-                outerGroundHeight = isWater ? 0.0f : float(map->minHeight) - 30.0f;
             }
             // два варианта: окрашенный по высоте и со спутниковым снимком
             for(int textured = 0; textured < 2; textured++)
@@ -2704,10 +2724,16 @@ void view3DArea::drawTerra()
     if (showBuildings && !buildings.footprints().isEmpty())
         drawBuildings();
 
-    // За пределами карт продолжаем поверхность по той же сфере,
-    // чуть ниже самой низкой точки карты, чтобы не было наложения
+    if (stencilBits > 0) {
+        glStencilFunc(GL_EQUAL, 0, 1);
+        glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+    } else {
+        glEnable(GL_POLYGON_OFFSET_FILL);
+        glPolygonOffset(1.0f, 8.0f);
+    }
+    // Continue the same reference sphere outside loaded terrain coverage.
     {
-        const double groundRadius = FullereneGrid::earthRadius + backgroundElevation();
+        const double groundRadius = FullereneGrid::earthRadius;
         const double extent = qMin(M_PI / 2.0, sceneRadius() / groundRadius);
         const double x = sceneCameraChart.x, z = sceneCameraChart.z;
         const Vec earthCenter(0.0, -FullereneGrid::earthRadius, 0.0);
@@ -2881,7 +2907,11 @@ void view3DArea::drawClouds()
     const float zFar   = camera()->zFar();
     const float radius = qMin(zFar * 0.8f, 80000.0f);
     const Vec pos = camera()->position();
-    skyView.drawClouds(pos, radius, globalTimeDebug, worldProjection);
+    const Vec up = (pos + Vec(0, FullereneGrid::earthRadius, 0)).unit();
+    const double nadir = -(camera()->viewDirection() * up);
+    // Fade the simulated cloud layer as the camera turns down to inspect the map.
+    const float opacity = float(1.0 - qBound(0.0, (nadir - 0.65) / 0.25, 1.0));
+    skyView.drawClouds(pos, radius, globalTimeDebug, worldProjection, opacity);
 }
 void view3DArea::keyReleaseEvent(QKeyEvent *e)
 {
