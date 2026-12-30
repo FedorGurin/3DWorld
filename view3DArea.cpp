@@ -38,7 +38,6 @@ using namespace qglviewer;
 namespace {
 constexpr double initialSceneRadius = 26000.0;
 constexpr double defaultNearCoefficient = 0.0001;
-constexpr double globeDistance = 180000.0;
 constexpr GLfloat propellerHubX = -1.88f;
 constexpr GLfloat propellerHubY = 2.035f;
 struct AircraftJoint {
@@ -1936,11 +1935,16 @@ void view3DArea::openGlobe(bool fromRegionalZoom)
     regionalFollowTravel = followCameraTravel;
     regionalFreeOffset = camera()->position() - camera()->pivotPoint();
     cameraToObject();
+    drawingRegionalFrame = true;
     const QImage regionalFrame = grabFramebuffer();
+    drawingRegionalFrame = false;
     globe->selectEarth();
     globe->setSkyTime(astronomicalSky, fixedSkyTime);
     updateGlobePosition(true);
-    globe->setRegionalFrame(regionalFrame, fromRegionalZoom);
+    const QPointF cursor = fromRegionalZoom && !cameraToThisObj && rect().contains(terrainCursor)
+        ? QPointF(double(terrainCursor.x()) / qMax(1, width()), double(terrainCursor.y()) / qMax(1, height()))
+        : QPointF(0.5, 0.5);
+    globe->setRegionalFrame(regionalFrame, fromRegionalZoom, cursor);
     if (globeNeedsTiles) {
         globe->reloadTiles();
         globeNeedsTiles = false;
@@ -1971,11 +1975,25 @@ void view3DArea::captureRegionalFrame(float factor)
         drawingRegionalFrame = true;
         const QImage frame = grabFramebuffer();
         drawingRegionalFrame = false;
-        globe->updateRegionalFrame(frame);
+        globe->updateRegionalFrame(frame, regionalZoomFactor);
     });
 }
 
-void view3DArea::viewGlobeRegion(double latitude, double longitude, const QPointF &cursor, float factor)
+double view3DArea::globeTransitionDepth() const
+{
+    const auto *view = camera();
+    const double halfHeight = FullereneGlobe::regionalHalfHeight(view->aspectRatio());
+    if (view->type() == Camera::ORTHOGRAPHIC) {
+        GLdouble width, height;
+        view->getOrthoWidthHeight(width, height);
+        const double depth = std::abs(view->cameraCoordinatesOf(view->pivotPoint()).z);
+        if (height > 0.0)
+            return halfHeight * depth / height;
+    }
+    return halfHeight / std::tan(view->fieldOfView() * 0.5);
+}
+
+void view3DArea::viewGlobeRegion(double latitude, double longitude, const QPointF &cursor, float factor, double bearing)
 {
     setCameraToObject(-1);
     cameraUp = false;
@@ -1983,17 +2001,20 @@ void view3DArea::viewGlobeRegion(double latitude, double longitude, const QPoint
     const Vec chart = worldProjection.chartCoordinates(latitude, longitude);
     const Vec point = worldProjection.project(Vec(chart.x, groundSurface(chart.x, chart.z), chart.z));
     const Vec up = worldProjection.rotate(chart.x, chart.z, Vec(0, 1, 0));
+    const Vec east = worldProjection.rotate(chart.x, chart.z, Vec(0, 0, 1));
+    const Vec north = worldProjection.rotate(chart.x, chart.z, Vec(1, 0, 0));
+    const double cs = std::cos(bearing), sn = std::sin(bearing);
+    const double depth = globeTransitionDepth();
     Quaternion orientation;
-    orientation.setFromRotatedBasis(worldProjection.rotate(chart.x, chart.z, Vec(0, 0, 1)),
-                                    worldProjection.rotate(chart.x, chart.z, Vec(1, 0, 0)), up);
+    orientation.setFromRotatedBasis(cs * east - sn * north, cs * north + sn * east, up);
     view->setOrientation(orientation);
-    view->setPosition(point + up * globeDistance);
-    view->setPivotPoint(point);
+    view->setPosition(point + up * depth);
+    view->frame()->setPivotPoint(point);
 
     terrainCursor = QPoint(qRound(cursor.x() * width()), qRound(cursor.y() * height()));
     Vec origin, direction;
     view->convertClickToLine(terrainCursor, origin, direction);
-    regionalFreeOffset = view->position() - origin + direction * (globeDistance / (direction * up));
+    regionalFreeOffset = view->position() - origin + direction * (depth / (direction * up));
     regionalZoomActive = true;
     regionalZoomFactor = factor;
     view->setPosition(point + regionalFreeOffset * factor);
@@ -2001,7 +2022,7 @@ void view3DArea::viewGlobeRegion(double latitude, double longitude, const QPoint
     drawingRegionalFrame = true;
     const QImage frame = grabFramebuffer();
     drawingRegionalFrame = false;
-    globe->updateRegionalFrame(frame);
+    globe->updateRegionalFrame(frame, factor);
 }
 
 void view3DArea::followObjectFromGlobe()
@@ -2019,7 +2040,7 @@ void view3DArea::followObjectFromGlobe()
     regionalFollowTravel = {};
     const glm::vec3 chase = object.code == NpuTelemetry::aircraftModelCode
         ? glm::vec3(-23.0f, 8.0f, 20.0f) : glm::vec3(-1500.0f, 100.0f, 0.0f);
-    regionalFollowOffset = glm::normalize(chase) * float(globeDistance);
+    regionalFollowOffset = glm::normalize(chase) * float(globeTransitionDepth());
     regionalFreeOffset = camera()->position() - camera()->pivotPoint();
     vecCameraInTargetSystem = regionalFollowOffset;
     drawingRegionalFrame = true;
@@ -2154,9 +2175,9 @@ void view3DArea::zoomAt(const QPoint &pixel, double factor)
     }
     depth = qMax(1.0, depth);
 
-    const bool toGlobe = factor > 1.0f && (depth * factor >= globeDistance ||
-        (!cameraToThisObj && (pivot - eye).norm() >= globeDistance));
-    const double wanted = factor > 1.0f ? qMin(depth * factor, qMax(depth, globeDistance))
+    const double transition = globeTransitionDepth() / (ray * forward);
+    const bool toGlobe = factor > 1.0 && depth * factor >= transition;
+    const double wanted = factor > 1.0 ? qMin(depth * factor, qMax(depth, transition))
                                         : qMax(minimumDepth, depth * factor);
     double travel = factor < 1.0f ? qMax(0.0, depth - wanted) : depth - wanted;
     if (travel > 0.0 && ground)
@@ -2322,7 +2343,7 @@ void view3DArea::mouseReleaseEvent(QMouseEvent *event)
 
 void view3DArea::drawStateLine(double sceneRange)
 {
-    if (!textIsEnabled())
+    if (drawingRegionalFrame || !textIsEnabled())
         return;
     QStringList flight;
     if (cameraToThisObj) {
@@ -2353,8 +2374,15 @@ void view3DArea::drawStateLine(double sceneRange)
         }
     }
 
-    if (terra && terrainStreaming && !streamer->loadingStatus().isEmpty())
-        flight << streamer->loadingStatus();
+    if (terra && terrainStreaming) {
+        const int target = streamer->tileZoom(), visible = streamer->displayedTileZoom();
+        flight << (visible >= 0 && visible != target ? tr("Тайлы z%1 → z%2").arg(visible).arg(target)
+                                                     : tr("Тайлы z%1").arg(target));
+        if (!streamer->loadingStatus().isEmpty())
+            flight << streamer->loadingStatus();
+    } else {
+        flight << tr("Тайлы z—");
+    }
     if (astronomicalSky) {
         const QDateTime time = fixedSkyTime.isValid() ? fixedSkyTime : QDateTime::currentDateTimeUtc();
         flight << tr("Небо · %1 UTC").arg(time.toUTC().toString(QStringLiteral("dd.MM.yyyy HH:mm")));

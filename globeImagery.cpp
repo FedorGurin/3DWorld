@@ -62,6 +62,7 @@ void GlobeImagery::reset()
     retryAfter_.clear();
     redraw_.stop();
     ready_ = 0;
+    displayedZoom_ = -1;
     retryWindowAt_ = 0;
     for (auto *reply : network_.findChildren<QNetworkReply *>())
         reply->abort();
@@ -75,6 +76,7 @@ void GlobeImagery::updateView(int body, const QVector3D &eye, float relativeZoom
             window_ = {};
             queue_.clear();
             ready_ = 0;
+            displayedZoom_ = -1;
             patchReady({terrain_->imagery() ? body : -1, -1, {}, {}});
         }
         return;
@@ -97,6 +99,8 @@ void GlobeImagery::updateView(int body, const QVector3D &eye, float relativeZoom
         return;
 
     retryWindowAt_ = now + 30000;
+    if (body != window_.body)
+        displayedZoom_ = -1;
     window_ = {body, level, bounds};
     if (!sameWindow)
         ready_ = 0;
@@ -248,6 +252,7 @@ void GlobeImagery::rebuildPatch()
         }
     }
     painter.end();
+    displayedZoom_ = imageZoom;
     patchReady({body, imageZoom, imageZoom >= 0 ? atlas.convertToFormat(QImage::Format_RGBA8888) : QImage(),
                 {float(bounds.x()) / cols, float(bounds.y()) / rows,
                  float(bounds.width()) / cols, float(bounds.height()) / rows}});

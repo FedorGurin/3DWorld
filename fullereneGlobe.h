@@ -18,8 +18,9 @@ public:
     explicit FullereneGlobe(TerrainStreamer *terrain, QWidget *parent);
     void selectEarth();
     void centerOn(double latitude, double longitude);
-    void setRegionalFrame(const QImage &frame, bool fromRegionalZoom);
-    void updateRegionalFrame(const QImage &frame);
+    static double regionalHalfHeight(double aspect);
+    void setRegionalFrame(const QImage &frame, bool fromRegionalZoom, const QPointF &cursor);
+    void updateRegionalFrame(const QImage &frame, float factor = 1.0f);
     bool regionalFrameVisible() const;
     void setObjectPosition(bool valid, double latitude, double longitude);
     void approachObject(double latitude, double longitude);
@@ -30,7 +31,7 @@ signals:
     void localViewRequested();
     void skyTimeShiftRequested(int pixels);
     void regionalScaleChanged(float factor);
-    void regionalTargetRequested(double latitude, double longitude, const QPointF &cursor, float factor);
+    void regionalTargetRequested(double latitude, double longitude, const QPointF &cursor, float factor, double bearing);
     void followObjectRequested();
     void objectApproachFinished();
 

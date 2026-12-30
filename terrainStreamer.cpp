@@ -332,6 +332,35 @@ QString TerrainStreamer::makeUrl(const QString &tmpl, int zoom, int x, int y) co
     return url;
 }
 
+int TerrainStreamer::tileZoom() const
+{
+    const int heightZoom = levels[0].zoom;
+    return imageryEnabled ? qMax(detailZoom, heightZoom + 1) : heightZoom;
+}
+
+int TerrainStreamer::displayedTileZoom() const
+{
+    if (imageryEnabled) {
+        const qint64 detailKey = (qint64(qMax(0, detailZoom)) << 40) |
+                                 (qint64(qMax(0, detailX)) << 20) | qMax(0, detailY);
+        const auto detail = rasterDetails.constFind(detailKey);
+        if (detail != rasterDetails.cend() && detail->geometry && detail->texture)
+            return detail->zoom;
+    }
+    for (const auto &level : levels) {
+        if (level.centerX < 0 || level.centerY < 0)
+            continue;
+        const auto tile = level.tiles.constFind(key(level.centerX, level.centerY));
+        if (tile == level.tiles.cend() || tile->listColor.isEmpty())
+            continue;
+        if (imageryEnabled && tile->texture && !tile->listTex.isEmpty())
+            return tile->previewTexture ? tile->previewZoom : level.zoom + 1;
+        if (!imageryEnabled && tile->elevationZoom >= 0)
+            return tile->elevationZoom;
+    }
+    return -1;
+}
+
 int TerrainStreamer::readyCount() const
 {
     int n = 0;
@@ -625,6 +654,7 @@ void TerrainStreamer::updateLevel(int levelIndex, double lat, double lon)
     std::sort(missing.begin(), missing.end(),
               [](const QPair<int, qint64> &a, const QPair<int, qint64> &b) {return a.first < b.first;});
     QList<TRequest> heights, images;
+    QHash<QString, QImage> cachedPreviews;
     for(const auto &m : missing)
     {
         TTile &t = level.tiles[m.second];
@@ -635,6 +665,28 @@ void TerrainStreamer::updateLevel(int levelIndex, double lat, double lon)
             t.imagePending = 4;
             t.image = QImage(2 * TILE_PX, 2 * TILE_PX, QImage::Format_ARGB32_Premultiplied);
             t.image.fill(Qt::transparent);
+            // At the globe hand-off the region may already have the overview in the shared cache.
+            // Crop that image in XYZ coordinates while the four sharper quadrants are pending.
+            for (int zoom = level.zoom; zoom >= levels.last().zoom; --zoom) {
+                const int depth = level.zoom - zoom, scale = 1 << depth;
+                const auto path = imagePath(zoom, t.x / scale, t.y / scale);
+                auto preview = cachedPreviews.constFind(path);
+                if (preview == cachedPreviews.cend())
+                    preview = cachedPreviews.insert(path, QImage(path));
+                if (preview->isNull())
+                    continue;
+                const int width = preview->width() / scale, height = preview->height() / scale;
+                if (width <= 0 || height <= 0)
+                    continue;
+                t.preview = preview->copy((t.x % scale) * width, (t.y % scale) * height, width, height);
+                t.previewZoom = zoom;
+                QPainter painter(&t.image);
+                painter.setRenderHint(QPainter::SmoothPixmapTransform);
+                painter.drawImage(t.image.rect(), t.preview);
+                if (t.g == 0)
+                    buildTile(t, {});
+                break;
+            }
             for(int p = 0; p < 4; p++)
                 images.append({levelIndex, m.second, p});
         }
@@ -1052,12 +1104,21 @@ void TerrainStreamer::drawTile(TTile &tile, const QSet<qint64> *covered, int &co
         compileBudget--;
     }
     // снимок загружен - создаем текстуру и вариант геометрии с текстурными координатами
-    if(imageryEnabled && tile.texture == 0 && tile.imagePending == 0 &&
-       !tile.image.isNull() && compileBudget > 0)
-    {
-        tile.texture = uploadTerrainTexture(tile.image);
-        tile.image = QImage();
-        compileBudget--;
+    if (imageryEnabled && compileBudget > 0) {
+        if (tile.imagePending == 0 && !tile.image.isNull() && (!tile.texture || tile.previewTexture)) {
+            if (tile.texture)
+                glDeleteTextures(1, &tile.texture);
+            tile.texture = uploadTerrainTexture(tile.image);
+            tile.previewTexture = false;
+            tile.image = tile.preview = {};
+            --compileBudget;
+        } else if (!tile.texture && !tile.preview.isNull()) {
+            tile.texture = uploadTerrainTexture(tile.preview);
+            tile.previewTexture = true;
+            tile.opaqueImage = !tile.preview.hasAlphaChannel();
+            tile.preview = {};
+            --compileBudget;
+        }
     }
     if (imageryEnabled && tile.texture != 0 && tile.listTex.isEmpty() && compileBudget > 0) {
         compileTile(tile, true);

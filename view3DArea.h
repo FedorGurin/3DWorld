@@ -349,7 +349,8 @@ private:
     qglviewer::Vec regionalFreeOffset;
     QVariantAnimation followZoom_;
     void captureRegionalFrame(float factor);
-    void viewGlobeRegion(double latitude, double longitude, const QPointF &cursor, float factor);
+    void viewGlobeRegion(double latitude, double longitude, const QPointF &cursor, float factor, double bearing);
+    double globeTransitionDepth() const;
     void followObjectFromGlobe();
     void finishGlobeApproach();
     void showGlobe();

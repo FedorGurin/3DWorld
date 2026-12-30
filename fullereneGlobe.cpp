@@ -58,7 +58,9 @@ constexpr int atlasSize = tileCount * tileSize;
 using FullereneGrid::earthRadius;
 constexpr float overviewReliefScale = 35.0f;
 constexpr float returnZoom = 56.0f;
-constexpr float regionBlendStart = 9.0f;
+constexpr float regionRequestStart = 9.0f;
+constexpr float regionBlendStart = 24.0f;
+constexpr float globeExtent = 1.16f;
 constexpr float patchFadeMs = 170.0f;
 constexpr char overviewMap[] = ":/globe/earth.jpg";
 constexpr char overviewCredit[] = "Sentinel-2 cloudless 2016 · EOX IT Services GmbH · "
@@ -311,19 +313,23 @@ public:
         update();
     }
 
-    void setRegionalFrame(const QImage &frame, bool fromRegionalZoom)
+    void setRegionalFrame(const QImage &frame, bool fromRegionalZoom, const QPointF &cursor)
     {
-        regionalFrame_ = frame;
+        regionalCursor_ = cursor;
+        if (fromRegionalZoom)
+            viewPan_ = cursor - QPointF(0.5, 0.5);
         regionalFramePan_ = viewPan_;
+        updateRegionalFrame(frame, 1.0f);
         if (fromRegionalZoom) {
             zoom_ = targetZoom_ = returnZoom;
             zoomTo(returnZoom / 1.20f);
         }
     }
 
-    void updateRegionalFrame(const QImage &frame)
+    void updateRegionalFrame(const QImage &frame, float factor)
     {
         regionalFrame_ = frame;
+        regionalFrameFactor_ = factor;
         update();
     }
 
@@ -485,7 +491,7 @@ public:
     std::function<void()> objectApproachFinished;
     std::function<void(int, const QVector3D &, float)> imageryView;
     std::function<void(float)> regionalTransition;
-    std::function<void(double, double, const QPointF &, float)> regionalTarget;
+    std::function<void(double, double, const QPointF &, float, double)> regionalTarget;
 
 protected:
     void initializeGL() override
@@ -529,9 +535,9 @@ protected:
         const QVector3D eye = viewingDirection();
         const float blend = regionalBlend();
         const float aspect = float(width()) / qMax(1, height());
-        const float extent = 1.16f / zoom_;
+        const float extent = globeExtent / zoom_;
         const float w = extent * qMax(1.0f, aspect), h = extent * qMax(1.0f, 1.0f / aspect);
-        const float reliefScale = 1.0f + (overviewReliefScale - 1.0f) * (1.0f - smoothStep(1.0f, regionBlendStart, zoom_));
+        const float reliefScale = 1.0f + (overviewReliefScale - 1.0f) * (1.0f - smoothStep(1.0f, regionRequestStart, zoom_));
         const float patchFade = patchClock_.isValid() ? smoothStep(0.0f, patchFadeMs, patchClock_.elapsed()) : 1.0f;
         const QMatrix4x4 orientation = viewRotation(eye);
         if (imageryView && (!flying_ || zoom_ * bodies[body_].radius > 0.80f)) {
@@ -663,8 +669,12 @@ protected:
         if (blend > 0.0f) {
             painter.setOpacity(blend);
             painter.setRenderHint(QPainter::SmoothPixmapTransform);
-            const QPointF offset = viewPan_ - regionalFramePan_;
-            painter.drawImage(QRectF(rect()).translated(offset.x() * width(), offset.y() * height()), regionalFrame_);
+            // The flight frame can arrive several ticks after the globe changes scale.
+            // Align it around the geographic anchor at the scale actually being drawn.
+            const double scale = regionalFrameFactor_ * zoom_ / returnZoom;
+            const QPointF offset = viewPan_ - regionalFramePan_ + regionalCursor_ * (1.0 - scale);
+            painter.drawImage(QRectF(offset.x() * width(), offset.y() * height(),
+                                     scale * width(), scale * height()), regionalFrame_);
         }
         if (patchFade < 1.0f)
             QTimer::singleShot(16, this, [this] { update(); });
@@ -796,18 +806,25 @@ protected:
         const QVector3D anchor = point.isNull() ? QVector3D() : orientation.mapVector(point);
         tileCursor_ = lastMouse_ = pixel.toPoint();
         hoverDelay_.stop();
-        if (body_ == 0 && delta > 0 && next > regionBlendStart && regionalTarget) {
-            // An explicit wheel approach enters the viewed region. The aircraft shortcut
-            // uses the separate approachObject animation.
+        const QVector3D screenUp = orientation.mapVector(QVector3D(0, 1, 0));
+        if (body_ == 0 && delta > 0 && next > regionRequestStart && regionalTarget) {
+            // Match the regional view to the globe's scale and screen orientation at the hand-off.
             const QVector3D target = anchor.isNull() ? eye : anchor;
-            const double latitude = qRadiansToDegrees(std::asin(qBound(-1.0f, target.z(), 1.0f)));
-            const double longitude = qRadiansToDegrees(std::atan2(target.y(), target.x()));
+            const double latitude = std::asin(qBound(-1.0f, target.z(), 1.0f));
+            const double longitude = std::atan2(target.y(), target.x());
+            const QVector3D east(-std::sin(longitude), std::cos(longitude), 0.0f);
+            const QVector3D north = QVector3D::crossProduct(target, east);
+            const auto turn = anchor.isNull() ? QQuaternion() : anchorRotation(eye, screenUp, anchor, cursor, returnZoom);
+            const QVector3D up = turn.rotatedVector(screenUp);
+            const double bearing = std::atan2(QVector3D::dotProduct(up, east), QVector3D::dotProduct(up, north));
+            regionalCursor_ = anchor.isNull() ? QPointF(0.5, 0.5) : cursor;
+            setViewingDirection(eye);
             manualView_ = true;
             regionalFramePan_ = viewPan_;
-            regionalTarget(latitude, longitude, anchor.isNull() ? QPointF(0.5, 0.5) : cursor,
-                           qMax(1.0f, returnZoom / qMax(regionBlendStart, zoom_)));
+            regionalTarget(qRadiansToDegrees(latitude), qRadiansToDegrees(longitude), regionalCursor_,
+                           qMax(1.0f, returnZoom / qMax(regionRequestStart, zoom_)), bearing);
         }
-        zoomTo(next, anchor, cursor, eye, orientation.mapVector(QVector3D(0, 1, 0)));
+        zoomTo(next, anchor, cursor, eye, screenUp);
     }
 
 private:
@@ -824,7 +841,7 @@ private:
     QVector3D diskPoint(QPointF cursor, float zoom, bool clamp = false) const
     {
         const float aspect = float(width()) / qMax(1, height());
-        const float extent = 1.16f / (zoom * bodies[body_].radius);
+        const float extent = globeExtent / (zoom * bodies[body_].radius);
         cursor -= viewPan_;
         QVector2D xy((2.0 * cursor.x() - 1.0) * extent * qMax(1.0f, aspect),
                      (1.0 - 2.0 * cursor.y()) * extent * qMax(1.0f, 1.0f / aspect));
@@ -836,12 +853,18 @@ private:
         return QVector3D(xy.x(), xy.y(), std::sqrt(qMax(0.0f, 1.0f - xy.lengthSquared())));
     }
 
+    QQuaternion anchorRotation(const QVector3D &eye, const QVector3D &up, const QVector3D &anchor,
+                               const QPointF &cursor, float zoom) const
+    {
+        const QVector3D point = diskPoint(cursor, zoom, true);
+        const QVector3D right = QVector3D::crossProduct(up, eye);
+        const QVector3D before = point.x() * right + point.y() * up + point.z() * eye;
+        return QQuaternion::rotationTo(before, anchor);
+    }
+
     void holdZoomAnchor()
     {
-        const QVector3D point = diskPoint(zoomCursor_, zoom_, true);
-        const QVector3D right = QVector3D::crossProduct(zoomStartUp_, zoomStartEye_);
-        const QVector3D before = point.x() * right + point.y() * zoomStartUp_ + point.z() * zoomStartEye_;
-        const QQuaternion turn = QQuaternion::rotationTo(before, zoomAnchor_);
+        const auto turn = anchorRotation(zoomStartEye_, zoomStartUp_, zoomAnchor_, zoomCursor_, zoom_);
         setViewingDirection(turn.rotatedVector(zoomStartEye_));
         viewUp_ = turn.rotatedVector(zoomStartUp_);
     }
@@ -857,6 +880,7 @@ private:
         approachStartEye_ = viewingDirection();
         animation_.stop();
         viewPan_ = regionalFramePan_ = {};
+        regionalCursor_ = QPointF(0.5, 0.5);
         approaching_ = true;
         approachEye_ = approachStartEye_;
         startZoom_ = zoom_;
@@ -1155,6 +1179,8 @@ private:
     QPoint pressPosition_, lastMouse_;
     bool mouseDragged_ = false;
     QPointF viewPan_, regionalFramePan_;
+    QPointF regionalCursor_{0.5, 0.5};
+    float regionalFrameFactor_ = 1.0f;
     QPoint tileCursor_{-1, -1};
     QPointF zoomCursor_;
     QVector3D zoomAnchor_, zoomStartEye_, zoomStartUp_, viewUp_;
@@ -1264,8 +1290,8 @@ FullereneGlobe::FullereneGlobe(TerrainStreamer *terrain, QWidget *parent)
     surface_->changeTime = [this](int pixels) { emit skyTimeShiftRequested(pixels); };
     surface_->chooseBody = [this](int index) { body_->setCurrentIndex(index); };
     surface_->regionalTransition = [this](float factor) { emit regionalScaleChanged(factor); };
-    surface_->regionalTarget = [this](double lat, double lon, const QPointF &cursor, float factor) {
-        emit regionalTargetRequested(lat, lon, cursor, factor);
+    surface_->regionalTarget = [this](double lat, double lon, const QPointF &cursor, float factor, double bearing) {
+        emit regionalTargetRequested(lat, lon, cursor, factor, bearing);
     };
     surface_->imageryView = [this](int body, const QVector3D &eye, float zoom) { imagery_->updateView(body, eye, zoom); };
     imagery_->patchReady = [this](GlobeImagery::Patch patch) {
@@ -1312,14 +1338,19 @@ void FullereneGlobe::centerOn(double latitude, double longitude)
     surface_->centerOn(latitude, longitude);
 }
 
-void FullereneGlobe::setRegionalFrame(const QImage &frame, bool fromRegionalZoom)
+double FullereneGlobe::regionalHalfHeight(double aspect)
 {
-    surface_->setRegionalFrame(frame, fromRegionalZoom);
+    return earthRadius * globeExtent / returnZoom * qMax(1.0, 1.0 / aspect);
 }
 
-void FullereneGlobe::updateRegionalFrame(const QImage &frame)
+void FullereneGlobe::setRegionalFrame(const QImage &frame, bool fromRegionalZoom, const QPointF &cursor)
 {
-    surface_->updateRegionalFrame(frame);
+    surface_->setRegionalFrame(frame, fromRegionalZoom, cursor);
+}
+
+void FullereneGlobe::updateRegionalFrame(const QImage &frame, float factor)
+{
+    surface_->updateRegionalFrame(frame, factor);
 }
 
 bool FullereneGlobe::regionalFrameVisible() const
@@ -1431,16 +1462,21 @@ void FullereneGlobe::updateStatus()
 {
     const int body = body_->currentIndex();
     const auto sourceMode = terrain_->isOffline() ? tr("Предзагруженная карта") : tr("Через интернет");
-    const auto tileStatus = [this] {
-        const QString count = tr("Тайлы z%1 · %2/%3").arg(imagery_->level()).arg(imagery_->readyCount()).arg(imagery_->visibleCount());
-        return imagery_->loading() ? count + tr(" · Загрузка") : count;
-    };
+    const int baseZoom = body == 0 ? tileZoom : 0;
+    const int requested = imagery_->level(body);
+    const int displayed = qMax(baseZoom, imagery_->displayedZoom(body));
+    QString tileStatus = requested > displayed ? tr("Тайлы z%1 → z%2").arg(displayed).arg(requested)
+                                               : tr("Тайлы z%1").arg(displayed);
+    if (requested >= 0) {
+        tileStatus += QStringLiteral(" · %1/%2").arg(imagery_->readyCount()).arg(imagery_->visibleCount());
+        if (imagery_->loading())
+            tileStatus += tr(" · Загрузка");
+    }
     if (body != 0) {
         const qint64 unit = body == 3 ? 100 : 100000;
         const QString distance = QLocale().toString(qRound64(surface_->distanceFromEarthKm(body) / unit) * unit);
         QString message = tr("%1 · От Земли ≈ %2 км · %3").arg(body_->currentText(), distance, sourceMode);
-        if (imagery_->visibleCount())
-            message += QStringLiteral(" · ") + tileStatus();
+        message += QStringLiteral(" · ") + tileStatus;
         status_->setText(message);
         attribution_->setText(tr("NASA/JPL Solar System Treks · обзорная карта Solar System Scope (CC BY 4.0)"));
         attribution_->show();
@@ -1451,8 +1487,7 @@ void FullereneGlobe::updateStatus()
     message += tr(" · Высоты %1/%2").arg(heightsReady_).arg(tileCount * tileCount);
     if (terrain_->imagery())
         message += tr(" · Снимки %1/%2").arg(imageryReady_).arg(tileCount * tileCount);
-    if (imagery_->visibleCount())
-        message += QStringLiteral(" · ") + tileStatus();
+    message += QStringLiteral(" · ") + tileStatus;
     if (pending_)
         message += tr(" · Загрузка (%1)").arg(pending_);
     bool showOrbits = false;

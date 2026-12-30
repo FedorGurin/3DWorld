@@ -26,7 +26,8 @@ public:
     GlobeImagery(TerrainStreamer *terrain, QObject *parent);
     void reset();
     void updateView(int body, const QVector3D &eye, float relativeZoom);
-    int level() const { return window_.zoom; }
+    int level(int body) const { return window_.body == body ? window_.zoom : -1; }
+    int displayedZoom(int body) const { return window_.body == body ? displayedZoom_ : -1; }
     int readyCount() const { return ready_; }
     int visibleCount() const { return window_.tiles.width() * window_.tiles.height(); }
     bool loading() const { return active_ || !queue_.isEmpty(); }
@@ -56,7 +57,7 @@ private:
     QSet<quint64> running_;
     QList<Tile> queue_;
     Window window_;
-    int active_ = 0, ready_ = 0;
+    int active_ = 0, ready_ = 0, displayedZoom_ = -1;
     quint64 generation_ = 0;
     qint64 retryWindowAt_ = 0;
 };

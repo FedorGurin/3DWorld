@@ -77,6 +77,9 @@ public:
     bool groundHeight(double x, double z, double &height, bool includeFlat = false) const;
     //! доля воды среди загруженных точек дальнего уровня
     float waterFraction() const;
+    //! активный уровень XYZ для запрашиваемых тайлов
+    int tileZoom() const;
+    int displayedTileZoom() const;
     //! кол-во загруженных и ожидаемых тайлов
     int readyCount() const;
     int pendingCount() const {return inFlight + detailInFlight + heightQueue.size() + imageQueue.size()
@@ -108,7 +111,9 @@ private:
         int imagePending;
         bool hasImagePart;
         bool opaqueImage;
-        QImage image;
+        QImage image, preview;
+        int previewZoom = -1;
+        bool previewTexture = false;
         GLuint texture;
         int water, count;
     };
