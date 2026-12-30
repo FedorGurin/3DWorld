@@ -78,6 +78,7 @@ typedef struct
     GLuint displayList;
     GLuint transparentList;
     QVector<GLuint> animatedLists;
+    QVector<qglviewer::Vec> wheelContacts;
     //! масштаб модели к реальным размерам, б/р
     float scale;
     //! радиус описанной сферы модели (в единицах файла)

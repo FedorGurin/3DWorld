@@ -70,6 +70,27 @@ bool belongsToJoint(const QString &mesh, const AircraftJoint &joint)
     return mesh == prefix || mesh.startsWith(prefix + QLatin1Char('_'));
 }
 
+QVector<Vec> wheelContacts(const objl::Loader &model)
+{
+    QVector<Vec> contacts;
+    for (const char *wheel : {"gear_nose_tire", "gear_left_tire", "gear_right_tire"}) {
+        const auto mesh = std::find_if(model.LoadedMeshes.begin(), model.LoadedMeshes.end(), [wheel](const auto &mesh) {
+            return mesh.MeshName == wheel;
+        });
+        if (mesh == model.LoadedMeshes.end() || mesh->Vertices.empty())
+            continue;
+
+        glm::vec3 low = mesh->Vertices.front().Position;
+        glm::vec3 high = low;
+        for (const auto &vertex : mesh->Vertices) {
+            low = glm::min(low, vertex.Position);
+            high = glm::max(high, vertex.Position);
+        }
+        contacts.append(Vec((low.x + high.x) * 0.5, low.y, (low.z + high.z) * 0.5));
+    }
+    return contacts;
+}
+
 glm::vec3 navigationColor(const std::string &material)
 {
     if (material == "nav_red")   return glm::vec3(1.0f, 0.055f, 0.026f);
@@ -845,6 +866,8 @@ void view3DArea::readAllModels()
         if (!loaded || obj.file.LoadedMaterials.empty())
             qWarning("3DWorld: %s — %s", qPrintable(path),
                      loaded ? "no materials, using neutral paint" : "cannot load model");
+        if (loaded && obj.code == NpuTelemetry::aircraftModelCode)
+            obj.wheelContacts = wheelContacts(obj.file);
         // радиус описанной сферы - для отсечения невидимых объектов
         for(const objl::Vertex &v : obj.file.LoadedVertices)
             obj.radius = qMax(obj.radius, glm::length(v.Position));
@@ -1753,12 +1776,28 @@ void view3DArea::drawObject(T3DObject *obj,
         glLightfv(GL_LIGHT2, GL_DIFFUSE, groundLight);
     }
 
-    const Vec centered = worldProjection.project(Vec(pos_x, pos_y, pos_z));
-    glTranslated(centered.x, centered.y, centered.z);
+    Vec centered = worldProjection.project(Vec(pos_x, pos_y, pos_z));
     Quaternion basis;
     basis.setFromRotatedBasis(worldProjection.rotate(pos_x, pos_z, Vec(1, 0, 0)),
                               worldProjection.rotate(pos_x, pos_z, Vec(0, 1, 0)),
                               worldProjection.rotate(pos_x, pos_z, Vec(0, 0, 1)));
+    if (aircraftControls.gear >= 0.999f && !obj->wheelContacts.isEmpty()) {
+        const Quaternion attitude = basis * Quaternion(Vec(0, 1, 0), psi_rad)
+                                          * Quaternion(Vec(0, 0, 1), tan_rad)
+                                          * Quaternion(Vec(1, 0, 0), gamma_rad);
+        double lift = 0.0;
+        for (const Vec &contact : obj->wheelContacts) {
+            const Vec wheel = worldProjection.unproject(centered + attitude.rotate(contact * scale));
+            bool hasElevation = false;
+            const double height = groundSurface(wheel.x, wheel.z, &hasElevation);
+            if (hasElevation)
+                lift = qMax(lift, height - wheel.y);
+        }
+        // Correct small contacts against the drawn terrain without moving the telemetry position.
+        constexpr double maxGroundLift = 0.50;
+        centered += basis.rotate(Vec(0, qMin(lift, maxGroundLift), 0));
+    }
+    glTranslated(centered.x, centered.y, centered.z);
     glMultMatrixd(basis.matrix());
 
     glRotated(radToGrad * psi_rad,0.0,1.0,0.0);
