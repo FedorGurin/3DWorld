@@ -1259,7 +1259,11 @@ FullereneGlobe::FullereneGlobe(TerrainStreamer *terrain, QWidget *parent)
     footer_->setAttribute(Qt::WA_TransparentForMouseEvents);
     for (auto *overlay : {controls_, footer_})
         overlay->setStyleSheet(QStringLiteral("QWidget { background-color: rgba(11, 25, 44, 205); color: white; }"
-                                               "QPushButton, QComboBox { background-color: #263b55; padding: 3px; }"
+                                               "QPushButton { background-color: #263b55; padding: 3px; }"
+                                               "QComboBox { background-color: #263b55; color: white; padding: 3px;"
+                                               "border: 1px solid #60758f; border-radius: 3px; }"
+                                               "QComboBox QAbstractItemView { background-color: #263b55; color: white;"
+                                               "selection-background-color: #466483; selection-color: white; }"
                                                "QCheckBox::indicator { width: 13px; height: 13px; background: #132238;"
                                                "border: 1px solid #8da3bc; border-radius: 3px; }"
                                                "QCheckBox::indicator:checked { background: #8bcbff; }"));
