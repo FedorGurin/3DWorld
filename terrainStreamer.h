@@ -48,9 +48,16 @@ public:
     QString imagerySource() const;
     QString loadingStatus() const {return lastStatus;}
     struct OverviewTile {
+        struct Images {
+            QImage base;
+            QImage roads;
+            QImage composite() const;
+        };
         std::function<QImage()> read;
+        std::function<QImage()> readRoads;
         QString url;
         QString cachePath;
+        Images readImages() const;
     };
     OverviewTile overviewTile(int zoom, int x, int y, bool satellite) const;
     bool isOffline() const {return offlineTiles;}
@@ -146,8 +153,9 @@ private:
     //! запуск загрузки следующих тайлов из очереди
     void pump();
     void startRequest(const TRequest &r);
-    void loadRaster(const TRequest &r, TTile &tile);
-    void requestTile(const TRequest &r, const TTile &tile, const QString &url, const QString &path);
+    void loadRaster(const TRequest &r, TTile &tile, const QImage &roads = {});
+    void requestTile(const TRequest &r, const TTile &tile, const QString &url, const QString &path,
+                     const QImage &roads = {});
     //! построение сетки тайла из изображения высот
     void buildTile(TTile &tile, const QImage &image, int sourceZoom = -1);
     //! часть снимка готова

@@ -379,6 +379,7 @@ private:
     QString visualVarSettingsFile;
     QString sasCacheDirectory;
     QString sasCacheLayer;
+    QString sasRoadLayer;
     void storeSasCacheSettings() const;
     QString elevationDirectory;
     //! наложение спутниковых снимков на рельеф

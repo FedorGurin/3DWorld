@@ -1373,15 +1373,17 @@ void FullereneGlobe::requestTile(int x, int y, bool satellite)
 {
     const auto tile = terrain_->overviewTile(tileZoom, x, y, satellite);
     const auto generation = tileGeneration_;
-    auto *worker = new QFutureWatcher<QImage>(this);
+    using Images = TerrainStreamer::OverviewTile::Images;
+    auto *worker = new QFutureWatcher<Images>(this);
     ++pending_;
-    connect(worker, &QFutureWatcher<QImage>::finished, this, [this, worker, tile, x, y, satellite, generation] {
-        const auto image = worker->result();
+    connect(worker, &QFutureWatcher<Images>::finished, this, [this, worker, tile, x, y, satellite, generation] {
+        const auto images = worker->result();
         worker->deleteLater();
         if (generation != tileGeneration_)
             return;
-        if (!image.isNull() || tile.url.isEmpty()) {
+        if (!images.base.isNull() || tile.url.isEmpty()) {
             --pending_;
+            const auto image = images.composite();
             if (!image.isNull())
                 placeTile(x, y, satellite, image);
             updateStatus();
@@ -1392,26 +1394,28 @@ void FullereneGlobe::requestTile(int x, int y, bool satellite)
         request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
         request.setRawHeader("User-Agent", "3DWorld fullerene globe");
         auto *reply = network_->get(request);
-        connect(reply, &QNetworkReply::finished, this, [this, reply, x, y, satellite, generation, path = tile.cachePath] {
+        connect(reply, &QNetworkReply::finished, this,
+                [this, reply, x, y, satellite, generation, path = tile.cachePath, roads = images.roads] {
             reply->deleteLater();
             if (generation != tileGeneration_)
                 return;
             --pending_;
-            if (reply->error() == QNetworkReply::NoError) {
-                const QByteArray data = reply->readAll();
-                const QImage image = QImage::fromData(data);
-                if (!image.isNull() && (satellite || image.size() == QSize(tileSize, tileSize))) {
-                    QDir().mkpath(QFileInfo(path).path());
-                    QSaveFile file(path);
-                    if (file.open(QIODevice::WriteOnly) && file.write(data) == data.size())
-                        file.commit();
-                    placeTile(x, y, satellite, image);
-                }
+            const QByteArray data = reply->error() == QNetworkReply::NoError ? reply->readAll() : QByteArray();
+            const QImage image = QImage::fromData(data);
+            const bool valid = !image.isNull() && (satellite || image.size() == QSize(tileSize, tileSize));
+            if (valid) {
+                QDir().mkpath(QFileInfo(path).path());
+                QSaveFile file(path);
+                if (file.open(QIODevice::WriteOnly) && file.write(data) == data.size())
+                    file.commit();
             }
+            const auto combined = Images{valid ? image : QImage(), roads}.composite();
+            if (!combined.isNull())
+                placeTile(x, y, satellite, combined);
             updateStatus();
         });
     });
-    worker->setFuture(QtConcurrent::run(tile.read));
+    worker->setFuture(QtConcurrent::run([tile] { return tile.readImages(); }));
 }
 
 void FullereneGlobe::placeTile(int x, int y, bool satellite, const QImage &image)
@@ -1467,7 +1471,8 @@ void FullereneGlobe::updateStatus()
     if (terrain_->imagery()) {
         credit = QString::fromUtf8(overviewCredit);
         const QString source = terrain_->imagerySource();
-        if (imageryReady_ > 0 && !source.isEmpty() && !source.startsWith(QLatin1String("Sentinel-2 cloudless - https://s2maps.eu")))
+        if ((imageryReady_ > 0 || imagery_->readyCount() > 0) && !source.isEmpty() &&
+            !source.startsWith(QLatin1String("Sentinel-2 cloudless - https://s2maps.eu")))
             credit += QStringLiteral(" · ") + source;
     }
     if (showOrbits) {

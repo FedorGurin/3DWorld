@@ -19,6 +19,7 @@ public:
     ~FormSettings();
     void setTerrainSource(bool offline, const QString &settingsFile, const QString &elevationDirectory);
     void setSasCache(const QString &directory, const QStringList &layers, const QString &active);
+    void setSasRoadLayers(bool cacheAvailable, const QStringList &layers, const QString &active);
     void showAstronomicalTime(const QDateTime &time);
 signals:
     void fog(bool);
@@ -55,6 +56,7 @@ signals:
     void visualVarSettingsChanged(const QString &path);
     void sasDirectoryChanged(const QString &path);
     void sasLayerChanged(const QString &layer);
+    void sasRoadLayerChanged(const QString &layer);
     void elevationDirectoryChanged(const QString &path);
     //! сеть: сглаживание движения, удаление молчащих объектов, запись, воспроизведение
     void smoothing(bool);

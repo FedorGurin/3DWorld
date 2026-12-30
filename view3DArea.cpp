@@ -218,6 +218,7 @@ view3DArea::view3DArea():QGLViewer()
     const QSettings mapSettings(QStringLiteral("3DWorld"), QStringLiteral("3DWorld"));
     sasCacheDirectory = mapSettings.value(QStringLiteral("SASPlanet/directory")).toString();
     sasCacheLayer = mapSettings.value(QStringLiteral("SASPlanet/layer")).toString();
+    sasRoadLayer = mapSettings.value(QStringLiteral("SASPlanet/roadLayer"), QStringLiteral("auto")).toString();
 
     glFunc = 0;
     terrainList        = 0;
@@ -407,6 +408,13 @@ view3DArea::view3DArea():QGLViewer()
         setLocalTileSettings(visualVarSettingsFile, offlineTerrain, elevationDirectory);
         storeSasCacheSettings();
     });
+    connect(setting, &FormSettings::sasRoadLayerChanged, this, [this](const QString &layer) {
+        if (sasRoadLayer == layer)
+            return;
+        sasRoadLayer = layer;
+        setLocalTileSettings(visualVarSettingsFile, offlineTerrain, elevationDirectory);
+        storeSasCacheSettings();
+    });
     connect(setting, &FormSettings::elevationDirectoryChanged, this, [this](const QString &path) {
         setLocalTileSettings(visualVarSettingsFile, offlineTerrain, path);
         startTerrainStreaming(streamer->originLat(), streamer->originLon());
@@ -473,11 +481,13 @@ void view3DArea::storeSasCacheSettings() const
     QSettings settings(QStringLiteral("3DWorld"), QStringLiteral("3DWorld"));
     settings.setValue(QStringLiteral("SASPlanet/directory"), sasCacheDirectory);
     settings.setValue(QStringLiteral("SASPlanet/layer"), sasCacheLayer);
+    settings.setValue(QStringLiteral("SASPlanet/roadLayer"), sasRoadLayer);
 }
 
 bool view3DArea::setSasCacheDirectory(const QString &directory, bool remember)
 {
-    if (!directory.isEmpty() && VisualVarTiles::cacheLayers(directory).isEmpty()) {
+    if (!directory.isEmpty() && VisualVarTiles::cacheLayers(directory).isEmpty() &&
+        VisualVarTiles::cacheRoadLayers(directory).isEmpty()) {
         setting->setTerrainStatus(tr("В папке нет поддерживаемых файловых слоёв SAS.Planet"));
         return false;
     }
@@ -495,7 +505,7 @@ void view3DArea::setLocalTileSettings(const QString &settingsFile, bool offline,
     visualVarSettingsFile = settingsFile;
     elevationDirectory = directory;
     offlineTerrain = offline;
-    const VisualVarTiles source(visualVarSettingsFile, sasCacheDirectory, sasCacheLayer);
+    const VisualVarTiles source(visualVarSettingsFile, sasCacheDirectory, sasCacheLayer, sasRoadLayer);
     if (source.usesSasCache())
         sasCacheLayer = source.layer();
     streamer->setLocalTiles(source, offlineTerrain, elevationDirectory);
@@ -503,6 +513,7 @@ void view3DArea::setLocalTileSettings(const QString &settingsFile, bool offline,
         terrainQueries->resetCache();
     setting->setTerrainSource(offlineTerrain, visualVarSettingsFile, elevationDirectory);
     setting->setSasCache(sasCacheDirectory, VisualVarTiles::cacheLayers(sasCacheDirectory), sasCacheLayer);
+    setting->setSasRoadLayers(source.usesSasCache(), VisualVarTiles::cacheRoadLayers(sasCacheDirectory), sasRoadLayer);
     setting->setTerrainStatus(!sasCacheDirectory.isEmpty() && !source.usesSasCache()
         ? tr("Проверьте путь к кэшу SAS.Planet") : QString());
     if (source.usesSasCache() && !terrainStreaming && !terrain->isRequested())

@@ -162,12 +162,13 @@ void GlobeImagery::pump()
         const auto generation = generation_;
         ++active_;
         running_.insert(tile.key());
-        auto *worker = new QFutureWatcher<QImage>(this);
-        connect(worker, &QFutureWatcher<QImage>::finished, this, [this, worker, tile, source, generation] {
-            const QImage image = worker->result();
+        using Images = TerrainStreamer::OverviewTile::Images;
+        auto *worker = new QFutureWatcher<Images>(this);
+        connect(worker, &QFutureWatcher<Images>::finished, this, [this, worker, tile, source, generation] {
+            const auto images = worker->result();
             worker->deleteLater();
-            if (generation != generation_ || !image.isNull() || source.url.isEmpty()) {
-                finish(tile, image, generation == generation_);
+            if (generation != generation_ || !images.base.isNull() || source.url.isEmpty()) {
+                finish(tile, images.composite(), generation == generation_);
                 return;
             }
             QNetworkRequest request{QUrl(source.url)};
@@ -175,7 +176,8 @@ void GlobeImagery::pump()
             request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
             request.setRawHeader("User-Agent", "3DWorld fullerene globe");
             auto *reply = network_.get(request);
-            connect(reply, &QNetworkReply::finished, this, [this, reply, tile, generation, path = source.cachePath] {
+            connect(reply, &QNetworkReply::finished, this,
+                    [this, reply, tile, generation, path = source.cachePath, roads = images.roads] {
                 if (generation != generation_) {
                     reply->deleteLater();
                     finish(tile, {}, false);
@@ -190,10 +192,10 @@ void GlobeImagery::pump()
                     if (file.open(QIODevice::WriteOnly) && file.write(data) == data.size())
                         file.commit();
                 }
-                finish(tile, image.size() == QSize(tileSize, tileSize) ? image : QImage(), true);
+                finish(tile, Images{image.size() == QSize(tileSize, tileSize) ? image : QImage(), roads}.composite(), true);
             });
         });
-        worker->setFuture(QtConcurrent::run([read = source.read] { return read ? read() : QImage(); }));
+        worker->setFuture(QtConcurrent::run([source] { return source.readImages(); }));
     }
 }
 

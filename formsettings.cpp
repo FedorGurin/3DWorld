@@ -95,6 +95,11 @@ FormSettings::FormSettings(QWidget *parent) :
         if (index >= 0)
             emit sasLayerChanged(ui->comboSasLayer->itemData(index).toString());
     });
+    connect(ui->comboSasRoadLayer, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int index) {
+        if (index >= 0)
+            emit sasRoadLayerChanged(ui->comboSasRoadLayer->itemData(index).toString());
+    });
+    setSasRoadLayers(false, {}, {});
     updateTerrainControls();
 
     ui->dateTimeSky->setTimeSpec(Qt::UTC);
@@ -183,6 +188,21 @@ void FormSettings::setSasCache(const QString &directory, const QStringList &laye
     ui->comboSasLayer->setVisible(!layers.isEmpty());
     ui->pushButtonClearSasCache->setEnabled(!directory.isEmpty());
     ui->pushButtonSasCache->setToolTip(directory.isEmpty() ? tr("Папка cache или папка растрового слоя SAS.Planet") : directory);
+}
+
+void FormSettings::setSasRoadLayers(bool cacheAvailable, const QStringList &layers, const QString &active)
+{
+    auto *combo = ui->comboSasRoadLayer;
+    const QSignalBlocker blocker(combo);
+    combo->clear();
+    combo->addItem(tr("Авто"), QStringLiteral("auto"));
+    for (const auto &layer : {QStringLiteral("both"), QStringLiteral("yahyb")}) {
+        const QString label = layer == QLatin1String("both") ? tr("Google") : tr("Яндекс");
+        combo->addItem(layers.contains(layer) ? label : tr("%1 · нет в кэше").arg(label), layer);
+    }
+    combo->addItem(tr("Без дорог"), QStringLiteral("none"));
+    combo->setCurrentIndex(qMax(0, combo->findData(active)));
+    combo->setEnabled(cacheAvailable);
 }
 
 void FormSettings::updateTerrainControls()

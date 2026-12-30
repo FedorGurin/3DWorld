@@ -15,6 +15,11 @@ constexpr int imageSize = 256;
 constexpr int detailSize = 1024;
 constexpr int maxParentLevels = 8;
 constexpr double eccentricity = 0.08181919084262149;
+
+bool hasTileLevels(const QDir &directory)
+{
+    return !directory.entryList({QStringLiteral("z[0-9]*")}, QDir::Dirs | QDir::Readable).isEmpty();
+}
 }
 
 const QList<VisualVarTiles::Source> &VisualVarTiles::sources()
@@ -33,76 +38,134 @@ const QList<VisualVarTiles::Source> &VisualVarTiles::sources()
     return maps;
 }
 
+const QList<VisualVarTiles::Source> &VisualVarTiles::roadSources()
+{
+    static const QList<Source> layers = {
+        {"both", "png", false, "google_hyb", "Гибрид Google", true},
+        {"yahyb", "png", true, "yand_hyb", "Гибрид Яндекс", true},
+    };
+    return layers;
+}
+
 QStringList VisualVarTiles::cacheLayers(const QString &directory)
 {
-    QStringList layers;
     if (directory.isEmpty())
-        return layers;
-    const QDir cache(directory);
-    for (const auto &source : sources()) {
-        const QString folder = QString::fromLatin1(source.folder);
-        const QDir layer = cache.dirName() == folder ? cache : QDir(cache.filePath(folder));
-        if (!layer.entryList({QStringLiteral("z[0-9]*")}, QDir::Dirs | QDir::Readable).isEmpty()) {
-            if (cache.dirName() == folder)
-                return {folder};
-            layers.append(folder);
-        }
+        return {};
+    QDir cache(directory);
+    if (hasTileLevels(cache)) {
+        for (const auto &source : sources())
+            if (cache.dirName() == QLatin1String(source.folder))
+                return {cache.dirName()};
+        for (const auto &source : roadSources())
+            if (cache.dirName() == QLatin1String(source.folder)) {
+                cache.cdUp();
+                break;
+            }
     }
+    QStringList layers;
+    for (const auto &source : sources())
+        if (hasTileLevels(QDir(cache.filePath(QLatin1String(source.folder)))))
+            layers.append(QLatin1String(source.folder));
+    return layers;
+}
+
+QStringList VisualVarTiles::cacheRoadLayers(const QString &directory)
+{
+    if (directory.isEmpty())
+        return {};
+    QDir cache(directory);
+    if (hasTileLevels(cache)) {
+        for (const auto &source : roadSources())
+            if (cache.dirName() == QLatin1String(source.folder))
+                return {cache.dirName()};
+        for (const auto &source : sources())
+            if (cache.dirName() == QLatin1String(source.folder)) {
+                cache.cdUp();
+                break;
+            }
+    }
+    QStringList layers;
+    for (const auto &source : roadSources())
+        if (hasTileLevels(QDir(cache.filePath(QLatin1String(source.folder)))))
+            layers.append(QLatin1String(source.folder));
     return layers;
 }
 
 QString VisualVarTiles::layerName(const QString &layer)
 {
-    for (const auto &source : sources())
-        if (layer == QLatin1String(source.folder))
-            return QString::fromUtf8(source.name);
+    for (const auto *list : {&sources(), &roadSources()})
+        for (const auto &source : *list)
+            if (layer == QLatin1String(source.folder))
+                return QString::fromUtf8(source.name);
     return layer;
 }
 
-VisualVarTiles::VisualVarTiles(const QString &settingsFile, const QString &sasCache, const QString &sasLayer)
+VisualVarTiles::VisualVarTiles(const QString &settingsFile, const QString &sasCache, const QString &sasLayer,
+                               const QString &sasRoadLayer)
 {
     QFile file(settingsFile);
     if (!settingsFile.isEmpty() && file.open(QIODevice::ReadOnly)) {
         const auto settings = QJsonDocument::fromJson(file.readAll()).object();
         const auto folder = settings.value(QStringLiteral("folders")).toObject().value(QStringLiteral("maps")).toString();
+        QString directory;
         if (!folder.isEmpty()) {
             // VisualVar resolves relative folders against its directory, which contains xml/visualvar.json.
             QDir baseDirectory = QFileInfo(settingsFile).absoluteDir();
             if (baseDirectory.dirName() == QStringLiteral("xml"))
                 baseDirectory.cdUp();
-            directory_ = baseDirectory.absoluteFilePath(folder);
+            directory = baseDirectory.absoluteFilePath(folder);
         }
         const auto map = settings.value(QStringLiteral("map")).toObject();
         const auto type = map.value(QStringLiteral("type")).toString(QStringLiteral("google_sat_ea"));
         for (const auto &source : sources())
             if (type == QLatin1String(source.type))
                 base_ = source;
+        base_.directory = directory;
         const auto layer = map.value(QStringLiteral("layer")).toString();
-        if (layer == QStringLiteral("google_hyb"))
-            overlay_ = {"both", "png", false};
-        else if (layer == QStringLiteral("yand_hyb"))
-            overlay_ = {"yahyb", "png", true};
+        for (const auto &source : roadSources())
+            if (layer == QLatin1String(source.type))
+                overlay_ = source;
+        overlay_.directory = directory;
     }
 
     const auto layers = cacheLayers(sasCache);
-    if (layers.isEmpty())
+    const auto roads = cacheRoadLayers(sasCache);
+    if (layers.isEmpty() && roads.isEmpty())
         return;
-    const auto previous = layer();
-    const auto selected = layers.contains(sasLayer) ? sasLayer : layers.contains(previous) ? previous : layers.first();
-    const QDir cache(sasCache);
-    directory_ = cache.dirName() == selected ? QFileInfo(cache.absolutePath()).absolutePath() : cache.absolutePath();
-    for (const auto &source : sources())
-        if (selected == QLatin1String(source.folder))
-            base_ = source;
-    if (previous != selected)
-        overlay_ = {};
+
+    QDir cache(sasCache);
+    if (layers.contains(cache.dirName()) || roads.contains(cache.dirName()))
+        cache.cdUp();
+    if (!layers.isEmpty()) {
+        const auto previous = layer();
+        const auto selected = layers.contains(sasLayer) ? sasLayer : layers.contains(previous) ? previous : layers.first();
+        for (const auto &source : sources())
+            if (selected == QLatin1String(source.folder))
+                base_ = source;
+        base_.directory = cache.absolutePath();
+        directBasemap_ = true;
+    }
+
+    QString selectedRoad = sasRoadLayer;
+    if (selectedRoad == QLatin1String("auto") && !roads.isEmpty()) {
+        const QString preferred = base_.ellipsoidal ? QStringLiteral("yahyb") : QStringLiteral("both");
+        selectedRoad = roads.contains(preferred) ? preferred : roads.first();
+    }
+    if (roads.contains(selectedRoad)) {
+        for (const auto &source : roadSources())
+            if (selectedRoad == QLatin1String(source.folder))
+                roads_ = source;
+        roads_.directory = cache.absolutePath();
+    }
+    // In direct-cache mode the road control replaces VisualVar's hybrid setting.
+    overlay_ = {};
     directCache_ = true;
 }
 
 QString VisualVarTiles::levelPath(const Source &source, int zoom) const
 {
     // SAS.Planet names the one-tile world z1, whereas XYZ calls it z0.
-    return QStringLiteral("%1/%2/z%3").arg(directory_, QLatin1String(source.folder)).arg(zoom + 1);
+    return QStringLiteral("%1/%2/z%3").arg(source.directory, QLatin1String(source.folder)).arg(zoom + 1);
 }
 
 QImage VisualVarTiles::readTileFile(const Source &source, int zoom, int x, int y) const
@@ -120,7 +183,7 @@ QImage VisualVarTiles::readTileFile(const Source &source, int zoom, int x, int y
     return image;
 }
 
-QImage VisualVarTiles::readSasTile(const Source &source, int zoom, int x, int y) const
+QImage VisualVarTiles::readSasTile(const Source &source, int zoom, int x, int y, bool useChildren) const
 {
     for (int depth = 0; depth <= qMin(zoom, maxParentLevels); ++depth) {
         const auto tile = readTileFile(source, zoom - depth, x >> depth, y >> depth);
@@ -135,6 +198,8 @@ QImage VisualVarTiles::readSasTile(const Source &source, int zoom, int x, int y)
         return tile.copy((x & mask) * crop, (y & mask) * crop, crop, crop)
                    .scaled(imageSize, imageSize, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
     }
+    if (!useChildren)
+        return {};
     // A field cache may only contain more detailed imagery. Assemble the covered area.
     QImage result;
     for (int depth = 1; depth <= 3; ++depth) {
@@ -163,6 +228,12 @@ QImage VisualVarTiles::readSasTile(const Source &source, int zoom, int x, int y)
 QImage VisualVarTiles::readDetailTile(const Source &source, int zoom, int x, int y) const
 {
     QImage image;
+    if (source.roads) {
+        const QImage parent = readSasTile(source, zoom, x, y, false);
+        if (!parent.isNull())
+            image = parent.scaled(detailSize, detailSize, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
+                          .convertToFormat(QImage::Format_ARGB32_Premultiplied);
+    }
     QPainter painter;
     // Paint fine tiles over the available coarse coverage. Missing cells stay transparent.
     for (int depth = 0; depth <= 4; ++depth) {
@@ -180,10 +251,14 @@ QImage VisualVarTiles::readDetailTile(const Source &source, int zoom, int x, int
                 if (tile.isNull())
                     continue;
                 if (!painter.isActive()) {
-                    image = QImage(detailSize, detailSize, QImage::Format_ARGB32_Premultiplied);
-                    image.fill(Qt::transparent);
+                    if (image.isNull()) {
+                        image = QImage(detailSize, detailSize, QImage::Format_ARGB32_Premultiplied);
+                        image.fill(Qt::transparent);
+                    }
                     painter.begin(&image);
                     painter.setRenderHint(QPainter::SmoothPixmapTransform);
+                    if (source.roads)
+                        painter.setCompositionMode(QPainter::CompositionMode_Source);
                 }
                 painter.drawImage(QRect(column * size, row * size, size, size), tile);
             }
@@ -247,7 +322,7 @@ QImage VisualVarTiles::load(int zoom, int x, int y) const
 
 QImage VisualVarTiles::loadDetail(int zoom, int x, int y) const
 {
-    return directCache_ ? load(zoom, x, y, true) : QImage();
+    return directBasemap_ ? load(zoom, x, y, true) : QImage();
 }
 
 QImage VisualVarTiles::load(int zoom, int x, int y, bool detail) const
@@ -264,4 +339,9 @@ QImage VisualVarTiles::load(int zoom, int x, int y, bool detail) const
         }
     }
     return image;
+}
+
+QImage VisualVarTiles::loadRoads(int zoom, int x, int y, bool detail) const
+{
+    return hasRoads() ? readSource(roads_, zoom, x, y, detail) : QImage();
 }

@@ -162,12 +162,36 @@ void TerrainStreamer::setLocalTiles(const VisualVarTiles &source, bool offline, 
 
 QString TerrainStreamer::imagerySource() const
 {
-    if (!visualVarTiles.isConfigured())
-        return imageryAttribution;
-    const QString local = visualVarTiles.usesSasCache()
-        ? tr("SAS.Planet · %1").arg(VisualVarTiles::layerName(visualVarTiles.layer()))
-        : tr("Локальные тайлы VisualVar / SAS.Planet");
-    return offlineTiles || imageryAttribution.isEmpty() ? local : local + " · " + imageryAttribution;
+    QStringList sources;
+    if (visualVarTiles.isConfigured()) {
+        sources << (visualVarTiles.usesSasCache()
+            ? tr("SAS.Planet · %1").arg(VisualVarTiles::layerName(visualVarTiles.layer()))
+            : tr("Локальные тайлы VisualVar / SAS.Planet"));
+    }
+    if (visualVarTiles.hasRoads())
+        sources << tr("Дороги SAS.Planet · %1").arg(VisualVarTiles::layerName(visualVarTiles.roadLayer()));
+    if (!imageryAttribution.isEmpty() && (!offlineTiles || !visualVarTiles.isConfigured()))
+        sources << imageryAttribution;
+    return sources.join(QStringLiteral(" · "));
+}
+
+QImage TerrainStreamer::OverviewTile::Images::composite() const
+{
+    if (base.isNull())
+        return roads;
+    if (roads.isNull())
+        return base;
+    QImage combined = base.convertToFormat(QImage::Format_ARGB32_Premultiplied);
+    QPainter painter(&combined);
+    painter.setRenderHint(QPainter::SmoothPixmapTransform);
+    painter.drawImage(combined.rect(), roads);
+    painter.end();
+    return combined;
+}
+
+TerrainStreamer::OverviewTile::Images TerrainStreamer::OverviewTile::readImages() const
+{
+    return {read ? read() : QImage(), readRoads ? readRoads() : QImage()};
 }
 
 TerrainStreamer::OverviewTile TerrainStreamer::overviewTile(int zoom, int x, int y, bool satellite) const
@@ -191,6 +215,8 @@ TerrainStreamer::OverviewTile TerrainStreamer::overviewTile(int zoom, int x, int
         const QImage cached(path);
         return cached.size() == tileSize ? cached : QImage();
     };
+    if (satellite && visualVarTiles.hasRoads())
+        tile.readRoads = [source = visualVarTiles, zoom, x, y] { return source.loadRoads(zoom, x, y); };
     if (!offlineTiles)
         tile.url = makeUrl(satellite ? imageryUrl : urlTemplate, zoom, x, y);
     return tile;
@@ -388,7 +414,7 @@ void TerrainStreamer::update(double focusX, double focusZ, double imagerySpan)
 void TerrainStreamer::updateRasterDetail(double latitude, double longitude, double imagerySpan)
 {
     constexpr int firstDetailZoom = 13, lastDetailZoom = 15;
-    const bool sasCache = visualVarTiles.usesSasCache();
+    const bool sasCache = visualVarTiles.hasSasBasemap();
     const double circumference = 2.0 * M_PI * EARTH_R * std::cos(latitude * M_PI / 180.0);
     const double desiredZoom = std::log2(2.5 * circumference / qMax(1.0, imagerySpan));
     int zoom = sasCache ? SAS_DETAIL_ZOOM : qBound(firstDetailZoom - 1, int(desiredZoom), lastDetailZoom);
@@ -475,22 +501,26 @@ void TerrainStreamer::pumpRasterDetail()
         it->requested = true;
         ++detailInFlight;
         auto source = overviewTile(it->zoom, it->x, it->y, true);
-        if (visualVarTiles.usesSasCache()) {
+        if (visualVarTiles.hasSasBasemap()) {
             source.read = [cache = visualVarTiles, x = it->x, y = it->y] {
                 return cache.loadDetail(SAS_DETAIL_ZOOM, x, y);
             };
+            if (visualVarTiles.hasRoads())
+                source.readRoads = [cache = visualVarTiles, x = it->x, y = it->y] {
+                    return cache.loadRoads(SAS_DETAIL_ZOOM, x, y, true);
+                };
             source.url.clear();
         }
-        auto *worker = new QFutureWatcher<QImage>(this);
-        connect(worker, &QFutureWatcher<QImage>::finished, this, [this, worker, k, serial = it->serial, source] {
-            const QImage image = worker->result();
+        auto *worker = new QFutureWatcher<OverviewTile::Images>(this);
+        connect(worker, &QFutureWatcher<OverviewTile::Images>::finished, this, [this, worker, k, serial = it->serial, source] {
+            const auto images = worker->result();
             worker->deleteLater();
             const auto tile = rasterDetails.find(k);
             const bool current = tile != rasterDetails.end() && tile->serial == serial;
-            if (current && !imageryEnabled && image.isNull())
+            if (current && !imageryEnabled && images.base.isNull())
                 tile->requested = false;
-            if (!current || !imageryEnabled || !image.isNull() || source.url.isEmpty()) {
-                finishRasterDetail(k, serial, image);
+            if (!current || !imageryEnabled || !images.base.isNull() || source.url.isEmpty()) {
+                finishRasterDetail(k, serial, images.composite());
                 return;
             }
             QNetworkRequest request{QUrl(source.url)};
@@ -502,8 +532,10 @@ void TerrainStreamer::pumpRasterDetail()
             reply->setProperty("key", k);
             reply->setProperty("serial", serial);
             reply->setProperty("path", source.cachePath);
+            if (!images.roads.isNull())
+                reply->setProperty("roads", images.roads);
         });
-        worker->setFuture(QtConcurrent::run(source.read));
+        worker->setFuture(QtConcurrent::run([source] { return source.readImages(); }));
     }
 }
 
@@ -652,27 +684,28 @@ void TerrainStreamer::startRequest(const TRequest &r)
     TTile &tile = *it;
     const int zoom = level.zoom, x = tile.x, y = tile.y;
     if (r.part >= 0) {
-        if (visualVarTiles.isConfigured()) {
+        if (visualVarTiles.isConfigured() || visualVarTiles.hasRoads()) {
             const auto serial = tile.serial;
-            auto *worker = new QFutureWatcher<QImage>(this);
-            connect(worker, &QFutureWatcher<QImage>::finished, this, [this, worker, r, serial] {
-                const QImage image = worker->result();
+            const auto source = visualVarTiles;
+            auto *worker = new QFutureWatcher<OverviewTile::Images>(this);
+            connect(worker, &QFutureWatcher<OverviewTile::Images>::finished, this, [this, worker, r, serial] {
+                const auto images = worker->result();
                 worker->deleteLater();
                 --inFlight;
                 auto &tiles = levels[r.level].tiles;
                 const auto it = tiles.find(r.key);
                 if (it != tiles.end() && it->serial == serial) {
-                    if (!image.isNull())
-                        imagePart(*it, r.part, image);
+                    if (!images.base.isNull())
+                        imagePart(*it, r.part, images.composite());
                     else
-                        loadRaster(r, *it);
+                        loadRaster(r, *it, images.roads);
                 }
                 pump();
             });
             ++inFlight;
-            const auto source = visualVarTiles;
             worker->setFuture(QtConcurrent::run([source, zoom, x, y, r] {
-                return source.load(zoom + 1, 2 * x + (r.part & 1), 2 * y + (r.part >> 1));
+                const int tx = 2 * x + (r.part & 1), ty = 2 * y + (r.part >> 1);
+                return OverviewTile::Images{source.load(zoom + 1, tx, ty), source.loadRoads(zoom + 1, tx, ty)};
             }));
         } else {
             loadRaster(r, tile);
@@ -696,7 +729,7 @@ void TerrainStreamer::startRequest(const TRequest &r)
     requestTile(r, tile, makeUrl(urlTemplate, zoom, x, y), tilePath(zoom, x, y));
 }
 
-void TerrainStreamer::loadRaster(const TRequest &r, TTile &tile)
+void TerrainStreamer::loadRaster(const TRequest &r, TTile &tile, const QImage &roads)
 {
     const int zoom = levels[r.level].zoom + 1;
     const int x = 2 * tile.x + (r.part & 1);
@@ -704,13 +737,14 @@ void TerrainStreamer::loadRaster(const TRequest &r, TTile &tile)
     const QString path = imagePath(zoom, x, y);
     const QImage cached(path);
     if (!cached.isNull() || offlineTiles) {
-        imagePart(tile, r.part, cached);
+        imagePart(tile, r.part, OverviewTile::Images{cached, roads}.composite());
         return;
     }
-    requestTile(r, tile, makeUrl(imageryUrl, zoom, x, y), path);
+    requestTile(r, tile, makeUrl(imageryUrl, zoom, x, y), path, roads);
 }
 
-void TerrainStreamer::requestTile(const TRequest &r, const TTile &tile, const QString &url, const QString &path)
+void TerrainStreamer::requestTile(const TRequest &r, const TTile &tile, const QString &url, const QString &path,
+                                  const QImage &roads)
 {
     QNetworkRequest request{QUrl(url)};
     request.setTransferTimeout(5000);
@@ -722,6 +756,8 @@ void TerrainStreamer::requestTile(const TRequest &r, const TTile &tile, const QS
     reply->setProperty("part", r.part);
     reply->setProperty("path", path);
     reply->setProperty("serial", tile.serial);
+    if (!roads.isNull())
+        reply->setProperty("roads", roads);
     inFlight++;
 }
 
@@ -738,7 +774,8 @@ void TerrainStreamer::replyFinished(QNetworkReply *reply)
             if (file.open(QIODevice::WriteOnly) && file.write(data) == data.size())
                 file.commit();
         }
-        finishRasterDetail(reply->property("key").toLongLong(), reply->property("serial").toULongLong(), image);
+        const auto combined = OverviewTile::Images{image, reply->property("roads").value<QImage>()}.composite();
+        finishRasterDetail(reply->property("key").toLongLong(), reply->property("serial").toULongLong(), combined);
         return;
     }
     inFlight--;
@@ -783,7 +820,7 @@ void TerrainStreamer::replyFinished(QNetworkReply *reply)
     {
         if(image.isNull())
             emit status(QString::fromUtf8("Ошибка загрузки снимка: %1").arg(reply->errorString()));
-        imagePart(*it, part, image);
+        imagePart(*it, part, OverviewTile::Images{image, reply->property("roads").value<QImage>()}.composite());
     }
     pump();
 }
@@ -1045,8 +1082,8 @@ void TerrainStreamer::drawTile(TTile &tile, const QSet<qint64> *covered, int &co
         glBindTexture(GL_TEXTURE_2D, tile.texture);
         glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
         if (!tile.opaqueImage) {
-            glEnable(GL_ALPHA_TEST);
-            glAlphaFunc(GL_GREATER, 0.5f);
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         }
         drawBlocks(tile.listTex);
         glBindTexture(GL_TEXTURE_2D, 0);
@@ -1061,8 +1098,8 @@ void TerrainStreamer::drawRasterDetail(int &compileBudget)
     const auto &near = levels[0];
     glPushAttrib(GL_ENABLE_BIT | GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_TEXTURE_BIT | GL_POLYGON_BIT);
     glEnable(GL_TEXTURE_2D);
-    glEnable(GL_ALPHA_TEST);
-    glAlphaFunc(GL_GREATER, 0.5f);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glEnable(GL_POLYGON_OFFSET_FILL);
     glPolygonOffset(-1.0f, -1.0f);
     glDepthMask(GL_FALSE);
